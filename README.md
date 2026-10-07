@@ -48,7 +48,7 @@ We built it after using [OpenWhispr](https://github.com/OpenWhispr/openwhispr) o
 - **History with Retry.** Each dictation is saved locally before it's pasted. Failed recordings are kept and can be retried with one click.
 - **Copy last transcription** from the tray menu if the text did not reach your text box.
 - **Clipboard left alone.** dictap pastes via the clipboard, then restores what was there when it safely can (best effort; if the clipboard changed meanwhile, your newer copy wins). Dictated text is kept out of <kbd>Win</kbd> + <kbd>V</kbd> history and cloud clipboard.
-- **Custom dictionary** for names and jargon (`Kubernetes`, `PostgreSQL`).
+- **Custom dictionary** for names and jargon (`Kubernetes`, `PostgreSQL`). dictap sends up to 100 words per dictation, newest first. Edit it in the app or with [`dictap dict`](#dictionary-from-the-command-line).
 - **Cancel** a slow transcription by pressing the hotkey twice. A countdown warns you before the 9:45 recording limit.
 - **API key in Windows Credential Manager**, not in a file.
 - **Per-user install, no admin.** Start menu entry (so Start search and Raycast find it), start with Windows, uninstall from Settings › Apps.
@@ -76,6 +76,26 @@ dictap runs in the tray. Choose **No** at the install prompt, or pass `--portabl
 
 **Update:** run the new `dictap.exe`; it replaces the installed copy and keeps your data.
 **Uninstall:** Settings › Apps › Installed apps › dictap. It asks whether to keep your history and key.
+
+## Dictionary from the command line
+
+`dictap dict` reads and edits the dictionary without opening a window, so scripts and coding agents can curate it. It talks to the same database as the app and works whether or not dictap is running; a running app refreshes its Dictionary page.
+
+```powershell
+dictap dict list [--json]
+dictap dict add Kubernetes "Jane Doe"
+dictap dict remove Kubernetes
+dictap dict set --expect-rev 12 PostgreSQL Ayush     # replace the whole list
+Get-Content words.txt | dictap dict set -             # one word per line from stdin
+```
+
+- `list` prints one word per line, in the order dictap sends them. `--json` returns `{"rev":N,"words":[{"word","source","added_ms","active"}]}`. `active` is false for words past the 100 dictap sends per dictation.
+- `add`, `remove` and `set` print one line per change (`added`, `exists`, `removed`, `not found`) and end with `rev N`. `set` also lists what it removed, so the output doubles as a backup.
+- `set` reads stdin only when you pass `-`, and refuses an empty list unless you add `--allow-empty`. With `--expect-rev N` it fails if the dictionary changed since revision N.
+- A word is 1 to 100 characters with no control characters. Quote a phrase to keep it as one word.
+- Exit codes: 0 done, 1 bad usage, 2 database error or busy, 3 revision conflict. Errors go to stderr.
+
+Output goes to a pipe or file directly, which is how an agent's subprocess captures it. dictap.exe is a Windows GUI program, so at an interactive PowerShell or cmd prompt the shell doesn't wait for it and the prompt can reappear before the output. Piping it (`dictap dict list | more`) makes the shell wait.
 
 ## Privacy
 

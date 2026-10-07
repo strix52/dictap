@@ -3,6 +3,7 @@
 mod audio;
 mod autostart;
 mod capture;
+mod cli;
 mod core;
 mod event;
 mod gemini;
@@ -54,6 +55,12 @@ fn main() {
     if std::env::args().any(|a| a == "--overlay-demo") {
         overlay_demo();
         return;
+    }
+    {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if cli::wants_cli(&args) {
+            std::process::exit(cli::run(&args[1..]));
+        }
     }
     if install::handle_args() {
         return;
