@@ -149,8 +149,9 @@ fn same_kind(a: Pending, b: Pending) -> bool {
 fn draft(kind: Pending, edits: Edits) -> Option<String> {
     match kind {
         Pending::Settings => Some(format!(
-            "{}\0{}",
+            "{}\0{}\0{}",
             ui::get_text(edits.hotkey),
+            ui::get_text(edits.add_word),
             ui::get_text(edits.language)
         )),
         Pending::Dictionary => Some(ui::get_text(edits.words)),
@@ -185,6 +186,7 @@ const ID_HOTKEY: usize = 102;
 const ID_LANGUAGE: usize = 103;
 const ID_KEY: usize = 104;
 const ID_WORDS: usize = 105;
+const ID_ADD_WORD: usize = 106;
 
 // Palette: the overlay's dark neutrals, one accent.
 #[derive(Clone, Copy, PartialEq)]
@@ -609,17 +611,19 @@ struct Edits {
     search: HWND,
     detail: HWND,
     hotkey: HWND,
+    add_word: HWND,
     language: HWND,
     key: HWND,
     words: HWND,
 }
 
 impl Edits {
-    fn all(&self) -> [(usize, HWND); 6] {
+    fn all(&self) -> [(usize, HWND); 7] {
         [
             (ID_SEARCH, self.search),
             (ID_DETAIL, self.detail),
             (ID_HOTKEY, self.hotkey),
+            (ID_ADD_WORD, self.add_word),
             (ID_LANGUAGE, self.language),
             (ID_KEY, self.key),
             (ID_WORDS, self.words),
@@ -690,6 +694,8 @@ struct App {
     autostart: bool,
     words: Vec<String>,
     hotkey_error: bool,
+    /// Why the add-word shortcut was refused.
+    add_word_error: Option<&'static str>,
     /// A message about the key and whether it is good news.
     key_note: Option<(String, bool)>,
     generation: u64,
@@ -852,6 +858,9 @@ fn apply_result(r: ActionResult) {
                     if let Some(c) = Chord::parse(&ui::get_text(a.edits.hotkey)) {
                         newer.hotkey = c.to_string();
                     }
+                    if let Ok(add) = parse_add_word(&ui::get_text(a.edits.add_word), &newer) {
+                        newer.add_word_hotkey = add;
+                    }
                     newer.language = ui::get_text(a.edits.language).trim().to_string();
                     a.settings = newer.clone();
                     newer
@@ -929,11 +938,13 @@ fn revert(kind: Pending) {
             let Some(edits) = with(|a| {
                 a.settings = s.clone();
                 a.hotkey_error = false;
+                a.add_word_error = None;
                 a.edits
             }) else {
                 return;
             };
             ui::set_text(edits.hotkey, &s.hotkey);
+            ui::set_text(edits.add_word, &s.add_word_hotkey);
             ui::set_text(edits.language, &s.language);
         }
         Pending::Dictionary => reload_dictionary(),
@@ -1008,7 +1019,9 @@ pub fn pre_translate(msg: &MSG) -> bool {
             let order: Vec<HWND> = match page {
                 Page::History => vec![app, edits.search, edits.detail],
                 Page::Dictionary => vec![edits.words, app],
-                Page::Settings => vec![app, edits.hotkey, edits.language, edits.key],
+                Page::Settings => {
+                    vec![app, edits.hotkey, edits.add_word, edits.language, edits.key]
+                }
             };
             let at = order.iter().position(|&h| h == focus).unwrap_or(0);
             let n = order.len();
@@ -1050,7 +1063,9 @@ pub fn pre_translate(msg: &MSG) -> bool {
             }
             true
         }
-        k if k == VK_RETURN.0 && (focus == edits.hotkey || focus == edits.language) => {
+        k if k == VK_RETURN.0
+            && (focus == edits.hotkey || focus == edits.add_word || focus == edits.language) =>
+        {
             focus_app();
             true
         }
@@ -1289,6 +1304,7 @@ fn create(page: Page) -> windows::core::Result<()> {
         search: mk("", single, ID_SEARCH, "Search"),
         detail: mk("", multi | ES_READONLY as u32, ID_DETAIL, ""),
         hotkey: mk(&settings.hotkey, single, ID_HOTKEY, "Ctrl+Win"),
+        add_word: mk(&settings.add_word_hotkey, single, ID_ADD_WORD, "Off"),
         language: mk(&settings.language, single, ID_LANGUAGE, "Auto-detect"),
         key: mk("", single | ES_PASSWORD as u32, ID_KEY, "Paste a new key"),
         words: mk(
@@ -1375,6 +1391,7 @@ fn create(page: Page) -> windows::core::Result<()> {
             autostart: crate::autostart::enabled(),
             words,
             hotkey_error: false,
+            add_word_error: None,
             key_note: None,
             generation,
             pending: HashMap::new(),
@@ -1646,6 +1663,24 @@ fn save_key() {
     refresh();
 }
 
+/// The add-word shortcut as it will be stored: empty (off), or a chord with a key that isn't
+/// the dictation chord. Otherwise why not.
+fn parse_add_word(text: &str, settings: &Settings) -> Result<String, &'static str> {
+    if text.trim().is_empty() {
+        return Ok(String::new());
+    }
+    let Some(chord) = Chord::parse(text) else {
+        return Err("Not a shortcut dictap understands — try Ctrl+Alt+D");
+    };
+    if chord.key == 0 {
+        return Err("Add a key to the modifiers, such as Ctrl+Alt+D");
+    }
+    if Chord::parse(&settings.hotkey) == Some(chord) {
+        return Err("That's already the dictation shortcut");
+    }
+    Ok(chord.to_string())
+}
+
 /// Saves a text field once the user leaves it.
 fn commit(id: usize) {
     let Some(edits) = with(|a| a.edits) else {
@@ -1665,6 +1700,24 @@ fn commit(id: usize) {
                 }
                 None => {
                     with(|a| a.hotkey_error = true);
+                    refresh();
+                }
+            }
+        }
+        ID_ADD_WORD => {
+            let text = ui::get_text(edits.add_word);
+            let current = with(|a| a.settings.clone());
+            let Some(current) = current else { return };
+            match parse_add_word(&text, &current) {
+                Ok(norm) => {
+                    if norm != text {
+                        ui::set_text(edits.add_word, &norm);
+                    }
+                    with(|a| a.add_word_error = None);
+                    save_settings(|s| s.add_word_hotkey = norm);
+                }
+                Err(why) => {
+                    with(|a| a.add_word_error = Some(why));
                     refresh();
                 }
             }
@@ -2625,7 +2678,14 @@ impl App {
         let (sounds, autostart) = (self.settings.sounds, self.autostart);
 
         // Dictation
-        let card = self.section(p, x, &mut y, cw, "Dictation", 3);
+        let add_word_desc = match self.add_word_error {
+            Some(why) => (why, RED),
+            None => (
+                "Select a word in any app, then press this to add it. Empty is off",
+                INK3,
+            ),
+        };
+        let card = self.section(p, x, &mut y, cw, "Dictation", 4);
         self.row_text(p, card, 0, "Shortcut", hotkey_desc);
         self.field(
             p,
@@ -2634,10 +2694,23 @@ impl App {
             None,
             Some(view),
         );
+        self.row_text(p, card, 1, "Add word shortcut", add_word_desc);
+        self.field(
+            p,
+            r(
+                card.right() - 18.0 - 200.0,
+                card.y + SET_ROW_H + 15.0,
+                200.0,
+                34.0,
+            ),
+            ID_ADD_WORD,
+            None,
+            Some(view),
+        );
         self.row_text(
             p,
             card,
-            1,
+            2,
             "Language",
             ("A language code such as en-GB, or empty to detect it", INK3),
         );
@@ -2645,7 +2718,7 @@ impl App {
             p,
             r(
                 card.right() - 18.0 - 200.0,
-                card.y + SET_ROW_H + 15.0,
+                card.y + 2.0 * SET_ROW_H + 15.0,
                 200.0,
                 34.0,
             ),
@@ -2656,11 +2729,11 @@ impl App {
         self.row_text(
             p,
             card,
-            2,
+            3,
             "Sounds",
             ("A soft chime when dictation starts and stops", INK3),
         );
-        self.toggle(p, card, 2, sounds, Hit::Sounds);
+        self.toggle(p, card, 3, sounds, Hit::Sounds);
 
         // History
         let card = self.section(p, x, &mut y, cw, "History", 1);
@@ -3190,6 +3263,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_CLOSE => {
             commit(ID_WORDS);
             commit(ID_HOTKEY);
+            commit(ID_ADD_WORD);
             commit(ID_LANGUAGE);
             // SAFETY: destroying our own window.
             let _ = unsafe { DestroyWindow(hwnd) };
@@ -3267,5 +3341,24 @@ mod request_tests {
         assert!(same_kind(Pending::Copy(1), Pending::Copy(2)));
         assert!(same_kind(Pending::Settings, Pending::Settings));
         assert!(!same_kind(Pending::Key, Pending::Settings));
+    }
+}
+
+#[cfg(test)]
+mod add_word_shortcut_tests {
+    use super::*;
+
+    #[test]
+    fn the_add_word_shortcut_needs_a_key_and_must_not_clash() {
+        let s = Settings::default(); // dictation is Ctrl+Win
+        assert_eq!(parse_add_word("  ", &s), Ok(String::new()));
+        assert_eq!(parse_add_word("ctrl+alt+d", &s), Ok("Ctrl+Alt+D".into()));
+        assert!(parse_add_word("Ctrl+Alt", &s).is_err());
+        assert!(parse_add_word("nonsense", &s).is_err());
+        let s = Settings {
+            hotkey: "Ctrl+Alt+D".into(),
+            ..Settings::default()
+        };
+        assert!(parse_add_word("Alt+Ctrl+D", &s).is_err());
     }
 }

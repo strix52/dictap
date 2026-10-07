@@ -18,10 +18,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_QUIT, WM_SYSKEYDOWN,
 };
 
-use super::ipc::{WM_APP_CANCEL, WM_APP_TOGGLE};
+use super::ipc::{WM_APP_ADD_WORD, WM_APP_CANCEL, WM_APP_TOGGLE};
 
 /// The active chord, packed. Written by the core on settings change, read by the callback.
 static CHORD: AtomicU64 = AtomicU64::new(0);
+
+/// The add-word chord, packed, plus one so that 0 means off. Always names a key.
+static ADD_CHORD: AtomicU64 = AtomicU64::new(0);
 
 /// Set by the core while a dictation is active: an unmodified Escape then cancels it.
 static ESCAPE: AtomicBool = AtomicBool::new(false);
@@ -65,10 +68,19 @@ thread_local! {
     static HOOK: Cell<Option<HHOOK>> = const { Cell::new(None) };
     static TARGET: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     static MACHINE: RefCell<ChordMachine> = RefCell::new(ChordMachine::default());
+    static ADD_MACHINE: RefCell<ChordMachine> = RefCell::new(ChordMachine::default());
 }
 
 pub fn set_chord(chord: Chord) {
     CHORD.store(chord.pack(), Ordering::Relaxed);
+}
+
+/// Sets or clears the add-word chord. A chord without a key is ignored.
+pub fn set_add_chord(chord: Option<Chord>) {
+    let packed = chord
+        .filter(|c| c.key != 0)
+        .map_or(0, |c| c.pack().wrapping_add(1));
+    ADD_CHORD.store(packed, Ordering::Relaxed);
 }
 
 /// Whether Escape cancels right now (a dictation is active).
@@ -159,6 +171,7 @@ fn install(target: HWND) -> windows::core::Result<()> {
     uninstall();
     TARGET.with(|t| t.set(target));
     MACHINE.with(|m| m.borrow_mut().reset());
+    ADD_MACHINE.with(|m| m.borrow_mut().reset());
     // SAFETY: `callback` matches HOOKPROC; a null module handle is allowed for WH_KEYBOARD_LL.
     let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(callback), None, 0)? };
     HOOK.with(|h| h.set(Some(hook)));
@@ -237,6 +250,21 @@ unsafe extern "system" fn callback(code: i32, wparam: WPARAM, lparam: LPARAM) ->
             }
             if out.swallow {
                 return LRESULT(1);
+            }
+            let add = ADD_CHORD.load(Ordering::Relaxed);
+            if add != 0 {
+                let chord = Chord::unpack(add - 1);
+                let out = ADD_MACHINE.with(|m| m.borrow_mut().feed(chord, vk, down, mods));
+                if out.toggle {
+                    let target = TARGET.with(Cell::get);
+                    // SAFETY: posting to our own window; failure only loses one request.
+                    let _ = unsafe {
+                        PostMessageW(Some(target), WM_APP_ADD_WORD, WPARAM(0), LPARAM(0))
+                    };
+                }
+                if out.swallow {
+                    return LRESULT(1);
+                }
             }
         }
     }

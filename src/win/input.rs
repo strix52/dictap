@@ -10,6 +10,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 const LCTRL: u16 = 0xA2;
 const LSHIFT: u16 = 0xA0;
 const V: u16 = 0x56;
+const C: u16 = 0x43;
 
 /// Modifiers checked per side, since GetAsyncKeyState reports physical state per side.
 const MODIFIERS: [u16; 8] = [0xA2, 0xA3, 0xA0, 0xA1, 0xA4, 0xA5, 0x5B, 0x5C];
@@ -79,10 +80,20 @@ fn unreleased(events: &[(u16, bool)], accepted: usize) -> Vec<u16> {
     down
 }
 
-/// Sends Ctrl+V (Ctrl+Shift+V for terminals). Modifiers the user is still holding are
+/// Sends Ctrl+V (Ctrl+Shift+V for terminals).
+pub fn paste(terminal: bool) -> Sent {
+    send_chord(V, terminal)
+}
+
+/// Sends Ctrl+C. Never for terminals, where it interrupts the running program.
+pub fn copy() -> Sent {
+    send_chord(C, false)
+}
+
+/// Sends Ctrl+`letter` (with Shift for terminals). Modifiers the user is still holding are
 /// released first so they don't turn it into e.g. Ctrl+Win+V, then pressed again.
 /// Reports whether Windows took every event, only some, or none.
-pub fn paste(terminal: bool) -> Sent {
+fn send_chord(letter: u16, terminal: bool) -> Sent {
     // SAFETY: plain query.
     let held: Vec<u16> = MODIFIERS
         .into_iter()
@@ -94,8 +105,8 @@ pub fn paste(terminal: bool) -> Sent {
     if terminal {
         events.push((LSHIFT, false));
     }
-    events.push((V, false));
-    events.push((V, true));
+    events.push((letter, false));
+    events.push((letter, true));
     if terminal {
         events.push((LSHIFT, true));
     }

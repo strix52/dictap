@@ -104,8 +104,14 @@ pub enum Effect {
     /// true = the start chime, false = the stop chime.
     Sound(bool),
     HistoryChanged,
+    /// The dictionary changed outside the Dictionary page: refresh it.
+    DictionaryChanged,
     UiResult(ActionResult),
     SetChord(Chord),
+    /// The add-word chord, or `None` to turn it off.
+    SetAddChord(Option<Chord>),
+    /// Copy the selection from the window in front.
+    CaptureSelection,
     /// Whether Escape cancels: on while a dictation is active.
     EscapeArmed(bool),
 }
@@ -197,6 +203,10 @@ impl Runtime for NativeRuntime {
                 }
                 Ok(())
             }
+            Effect::DictionaryChanged => {
+                crate::win::ipc::notify_dictionary_changed();
+                Ok(())
+            }
             Effect::HistoryChanged => {
                 crate::win::app::changed();
                 Ok(())
@@ -209,6 +219,14 @@ impl Runtime for NativeRuntime {
                 crate::win::hook::set_chord(c);
                 Ok(())
             }
+            Effect::SetAddChord(c) => {
+                crate::win::hook::set_add_chord(c);
+                Ok(())
+            }
+            Effect::CaptureSelection => self
+                .paste_tx()?
+                .send(paste::Job::Capture)
+                .map_err(io::Error::other),
             Effect::EscapeArmed(on) => {
                 crate::win::hook::set_escape(on);
                 Ok(())
@@ -335,6 +353,8 @@ pub struct Core<R: Runtime = NativeRuntime> {
     hud_epoch: u64,
     hud_owner: Option<HudOwner>,
     paste_pending: Option<SessionId>,
+    /// An add-word capture is with the paste worker.
+    capturing: bool,
     tray_on: bool,
     escape_on: bool,
     quit_by: Option<Instant>,
@@ -439,6 +459,7 @@ impl<R: Runtime> Core<R> {
             hud_epoch: 0,
             hud_owner: None,
             paste_pending: None,
+            capturing: false,
             tray_on: false,
             escape_on: false,
             quit_by: None,
@@ -449,6 +470,9 @@ impl<R: Runtime> Core<R> {
     /// Real-machine start-up work: chord, folders, crash recovery, first-run import, pruning.
     fn startup(&mut self) {
         let _ = self.rt.emit(Effect::SetChord(self.settings.chord()));
+        let _ = self
+            .rt
+            .emit(Effect::SetAddChord(self.settings.add_word_chord()));
         let _ = std::fs::create_dir_all(&self.paths.spool);
         let _ = std::fs::create_dir_all(&self.paths.failed);
         persist::recover(&self.store, &RealFs, &self.dirs);
@@ -583,6 +607,37 @@ impl<R: Runtime> Core<R> {
         }
     }
 
+    /// The add-word chord's result: store the selected text as a manual dictionary word.
+    fn selection(&mut self, found: paste::Selection) {
+        let text = match found {
+            paste::Selection::Text(t) => t,
+            paste::Selection::Nothing => {
+                return self.notice("Select a word first", Tone::Info);
+            }
+            paste::Selection::Unavailable(why) => return self.notice(why, Tone::Info),
+        };
+        let Some(word) = crate::store::clean_word(&text) else {
+            return self.notice("Select one word or short phrase", Tone::Info);
+        };
+        let word = word.to_string();
+        match self
+            .store
+            .edit_dictionary(std::slice::from_ref(&word), &[], self.now.unix_ms)
+        {
+            Ok(change) if change.added.is_empty() => {
+                self.notice(&format!("Already in the dictionary: {word}"), Tone::Info);
+            }
+            Ok(_) => {
+                self.fx(Effect::DictionaryChanged);
+                self.notice(&format!("Added to the dictionary: {word}"), Tone::Info);
+            }
+            Err(e) => {
+                log::error!("dictionary: {e}");
+                self.notice("Couldn't save the dictionary", Tone::Error);
+            }
+        }
+    }
+
     fn history_changed(&mut self) {
         self.fx(Effect::HistoryChanged);
     }
@@ -598,6 +653,20 @@ impl<R: Runtime> Core<R> {
                 }
             }
             Event::Cancel => self.discard_active(),
+            Event::AddWord => {
+                // Not while dictating or pasting: Ctrl+C and the clipboard belong to them.
+                if self.quit_by.is_none()
+                    && matches!(self.state, State::Idle)
+                    && self.paste_pending.is_none()
+                    && !self.capturing
+                {
+                    self.capturing = self.rt.emit(Effect::CaptureSelection).is_ok();
+                }
+            }
+            Event::Selection(found) => {
+                self.capturing = false;
+                self.selection(found);
+            }
             Event::Power(p) => {
                 log::info!("power: {p:?}");
                 match p {
@@ -1694,6 +1763,7 @@ impl<R: Runtime> Core<R> {
             return Err(fail("Couldn't save settings"));
         }
         self.fx(Effect::SetChord(s.chord()));
+        self.fx(Effect::SetAddChord(s.add_word_chord()));
         let prune = s.keep_days != self.settings.keep_days;
         self.settings = s;
         if prune {
@@ -3117,5 +3187,71 @@ mod tests {
             result: Ok(()),
         });
         assert_eq!(reply_for(&h, id), vec![Ok(ActionSuccess::Copied)]);
+    }
+
+    #[test]
+    fn add_word_chord_captures_once_and_only_while_idle() {
+        let mut h = H::new();
+        h.ev(Event::AddWord);
+        h.ev(Event::AddWord); // one capture at a time
+        assert_eq!(h.fx().count(|e| matches!(e, Effect::CaptureSelection)), 1);
+
+        let mut h = H::new();
+        h.ev(Event::Toggle); // recording
+        h.ev(Event::AddWord);
+        assert_eq!(h.fx().count(|e| matches!(e, Effect::CaptureSelection)), 0);
+    }
+
+    #[test]
+    fn a_selected_word_is_stored_as_manual_and_announced() {
+        let mut h = H::new();
+        h.ev(Event::AddWord);
+        h.ev(Event::Selection(paste::Selection::Text(
+            "  Kubernetes
+"
+            .into(),
+        )));
+        let (_, entries) = h.core.store.dictionary_entries(10).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            (entries[0].word.as_str(), entries[0].source.as_str()),
+            ("Kubernetes", "manual")
+        );
+        assert_eq!(
+            h.fx().last_text().as_deref(),
+            Some("Added to the dictionary: Kubernetes")
+        );
+        assert_eq!(h.fx().count(|e| matches!(e, Effect::DictionaryChanged)), 1);
+
+        // Again: nothing new, and the page is not told.
+        h.ev(Event::AddWord);
+        h.ev(Event::Selection(paste::Selection::Text(
+            "kubernetes".into(),
+        )));
+        assert_eq!(h.core.store.dictionary().unwrap().len(), 1);
+        assert_eq!(
+            h.fx().last_text().as_deref(),
+            Some("Already in the dictionary: kubernetes")
+        );
+        assert_eq!(h.fx().count(|e| matches!(e, Effect::DictionaryChanged)), 1);
+    }
+
+    #[test]
+    fn selections_that_cannot_be_words_are_refused_and_the_next_capture_still_runs() {
+        let mut h = H::new();
+        for text in [
+            "",
+            "a
+b",
+            &"x".repeat(101),
+        ] {
+            h.ev(Event::AddWord);
+            h.ev(Event::Selection(paste::Selection::Text(text.into())));
+        }
+        assert!(h.core.store.dictionary().unwrap().is_empty());
+        assert_eq!(h.fx().count(|e| matches!(e, Effect::CaptureSelection)), 3);
+        h.ev(Event::AddWord);
+        h.ev(Event::Selection(paste::Selection::Nothing));
+        assert_eq!(h.fx().last_text().as_deref(), Some("Select a word first"));
     }
 }

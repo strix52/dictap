@@ -10,6 +10,8 @@ use std::path::Path;
 pub struct Settings {
     /// Chord text, e.g. "Ctrl+Win".
     pub hotkey: String,
+    /// Chord that adds the selected text to the dictionary, e.g. "Ctrl+Alt+D". Empty is off.
+    pub add_word_hotkey: String,
     /// BCP-47 code; empty means auto-detect (no `languageCodes` sent).
     pub language: String,
     pub sounds: bool,
@@ -21,6 +23,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             hotkey: Chord::DEFAULT.to_string(),
+            add_word_hotkey: String::new(),
             language: String::new(),
             sounds: true,
             keep_days: 0,
@@ -68,6 +71,12 @@ impl Settings {
         Chord::parse(&self.hotkey).unwrap_or(Chord::DEFAULT)
     }
 
+    /// The add-word chord, if it is set, names a key (not only modifiers) and differs from
+    /// the dictation chord.
+    pub fn add_word_chord(&self) -> Option<Chord> {
+        Chord::parse(&self.add_word_hotkey).filter(|c| c.key != 0 && *c != self.chord())
+    }
+
     pub fn language(&self) -> Option<&str> {
         Some(self.language.trim()).filter(|l| !l.is_empty())
     }
@@ -86,6 +95,7 @@ mod tests {
 
         let s = Settings {
             hotkey: "Ctrl+Shift+Space".into(),
+            add_word_hotkey: "Ctrl+Alt+D".into(),
             language: String::new(),
             sounds: false,
             keep_days: 30,

@@ -28,6 +28,9 @@ pub const WM_APP_CANCEL: u32 = WM_APP + 5;
 /// From the CLI: the dictionary changed on disk. (+10 is the app window's.)
 pub const WM_APP_DICTIONARY_CHANGED: u32 = WM_APP + 6;
 
+/// From the keyboard hook: the add-selected-word chord.
+pub const WM_APP_ADD_WORD: u32 = WM_APP + 7;
+
 const CLASS: windows::core::PCWSTR = w!("dictap.ipc");
 
 /// The IPC window, as an integer so other threads can post to it.
@@ -164,6 +167,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     match msg {
         WM_APP_TOGGLE => send(Event::Toggle),
         WM_APP_CANCEL => send(Event::Cancel),
+        WM_APP_ADD_WORD => send(Event::AddWord),
         WM_APP_DICTIONARY_CHANGED => super::app::dictionary_changed(),
         WM_APP_SHOW => super::app::show(super::app::Page::from_index(wparam.0)),
         WM_POWERBROADCAST => match wparam.0 as u32 {

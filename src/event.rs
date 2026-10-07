@@ -29,6 +29,10 @@ impl RequestId {
 pub enum Event {
     /// Hotkey or tray: start or stop dictation.
     Toggle,
+    /// The add-word chord: copy the selected text and add it to the dictionary.
+    AddWord,
+    /// What the paste worker found selected.
+    Selection(crate::paste::Selection),
     /// Escape during a dictation: end it and keep nothing.
     Cancel,
     Power(PowerEvent),

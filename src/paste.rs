@@ -116,6 +116,8 @@ pub enum Job {
         request: RequestId,
         text: String,
     },
+    /// Copy the selection out of the window in front, then put the clipboard back.
+    Capture,
 }
 
 pub struct PasteRequest {
@@ -171,6 +173,16 @@ impl Outcome {
     }
 }
 
+/// What the add-word chord found.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Selection {
+    Text(String),
+    /// The window answered Ctrl+C with nothing: no selection, or no text in it.
+    Nothing,
+    /// Why nothing was tried or the copy couldn't be sent, as a notice for the overlay.
+    Unavailable(&'static str),
+}
+
 pub struct Pasted {
     pub session: SessionId,
     pub row_id: i64,
@@ -181,6 +193,7 @@ pub struct Pasted {
 /// Everything delivery needs from the desktop.
 pub trait Desktop {
     type Lease;
+    type Capture;
     fn window_exists(&self, w: Window) -> bool;
     fn identity(&self, w: Window) -> (u32, u32);
     fn foreground(&self) -> Option<Window>;
@@ -194,6 +207,10 @@ pub trait Desktop {
     fn restore(&self, lease: &Self::Lease) -> RestoreOutcome;
     /// A private copy (kept out of clipboard history).
     fn copy_private(&self, text: &str) -> Result<(), ClipboardError>;
+    fn begin_capture(&self) -> Result<Self::Capture, ClipboardError>;
+    fn send_copy(&self) -> Sent;
+    fn read_capture(&self, c: &Self::Capture) -> Option<String>;
+    fn end_capture(&self, c: &Self::Capture) -> RestoreOutcome;
     fn pause(&self, d: Duration);
 }
 
@@ -203,6 +220,7 @@ struct Native {
 
 impl Desktop for Native {
     type Lease = clipboard::ClipboardLease;
+    type Capture = clipboard::Capture;
 
     fn window_exists(&self, w: Window) -> bool {
         window::exists(w)
@@ -243,6 +261,18 @@ impl Desktop for Native {
     }
     fn copy_private(&self, text: &str) -> Result<(), ClipboardError> {
         clipboard::copy_text(self.owner, text, true)
+    }
+    fn begin_capture(&self) -> Result<Self::Capture, ClipboardError> {
+        clipboard::begin_capture(self.owner)
+    }
+    fn send_copy(&self) -> Sent {
+        input::copy()
+    }
+    fn read_capture(&self, c: &Self::Capture) -> Option<String> {
+        clipboard::read_capture(self.owner, c)
+    }
+    fn end_capture(&self, c: &Self::Capture) -> RestoreOutcome {
+        clipboard::end_capture(self.owner, c)
     }
     fn pause(&self, d: Duration) {
         std::thread::sleep(d);
@@ -294,6 +324,22 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>) {
                     None => Err(ActionFailure("Couldn't copy to the clipboard".into())),
                 };
                 let _ = events.send(Event::Copied { request, result });
+            }
+            Job::Capture => {
+                let found = match owner {
+                    Some(owner) => capture_selection(&Native { owner }),
+                    None => Selection::Unavailable("Couldn't reach the clipboard"),
+                };
+                // The selected text is never logged.
+                log::info!(
+                    "add word: {}",
+                    match &found {
+                        Selection::Text(_) => "got text",
+                        Selection::Nothing => "nothing selected",
+                        Selection::Unavailable(why) => why,
+                    }
+                );
+                let _ = events.send(Event::Selection(found));
             }
         }
     }
@@ -389,6 +435,42 @@ pub fn deliver<D: Desktop>(d: &D, req: &PasteRequest) -> Outcome {
     Outcome::Attempted
 }
 
+/// Copies the selection out of the window in front. Never into a terminal (Ctrl+C would
+/// interrupt the program running there), dictap's own windows, or a window we can't reach.
+/// The clipboard is put back unless something else was copied meanwhile.
+pub fn capture_selection<D: Desktop>(d: &D) -> Selection {
+    let Some(w) = d.foreground() else {
+        return Selection::Unavailable("No window to read from");
+    };
+    if d.is_own(w) {
+        return Selection::Unavailable("Select the word in another window");
+    }
+    if d.is_terminal(w) {
+        return Selection::Unavailable("Can't read a selection from a terminal");
+    }
+    match d.reach(w) {
+        Reach::Reachable => {}
+        Reach::Blocked => return Selection::Unavailable("Can't read from an admin window"),
+        Reach::Unknown => return Selection::Unavailable("Can't read from this window"),
+    }
+    let Ok(capture) = d.begin_capture() else {
+        return Selection::Unavailable("The clipboard is busy");
+    };
+    let sent = d.send_copy();
+    let text = (sent == Sent::All)
+        .then(|| d.read_capture(&capture))
+        .flatten();
+    match d.end_capture(&capture) {
+        RestoreOutcome::Restored | RestoreOutcome::Changed => {}
+        other => log::warn!("add word: clipboard restore: {other:?}"),
+    }
+    match (sent, text) {
+        (Sent::All, Some(t)) => Selection::Text(t),
+        (Sent::All, None) => Selection::Nothing,
+        _ => Selection::Unavailable("Couldn't copy the selection"),
+    }
+}
+
 fn restore_quietly<D: Desktop>(d: &D, lease: &D::Lease) {
     match d.restore(lease) {
         RestoreOutcome::Restored | RestoreOutcome::Changed => {}
@@ -418,6 +500,9 @@ mod tests {
         owned: Cell<bool>,
         sent: Cell<Sent>,
         copy: Cell<Result<(), ClipboardError>>,
+        terminal: Cell<bool>,
+        /// What Ctrl+C puts on the clipboard; `None` is no selection.
+        selected: Cell<Option<&'static str>>,
         log: RefCell<Vec<&'static str>>,
         // Runs just before the named step.
         hook: RefCell<Option<Hook>>,
@@ -436,6 +521,8 @@ mod tests {
                 owned: Cell::new(true),
                 sent: Cell::new(Sent::All),
                 copy: Cell::new(Ok(())),
+                terminal: Cell::new(false),
+                selected: Cell::new(None),
                 log: RefCell::new(Vec::new()),
                 hook: RefCell::new(None),
             }
@@ -460,6 +547,7 @@ mod tests {
 
     impl Desktop for Fake {
         type Lease = ();
+        type Capture = ();
         fn window_exists(&self, _: Window) -> bool {
             self.exists.get()
         }
@@ -483,7 +571,7 @@ mod tests {
             self.reach.get()
         }
         fn is_terminal(&self, _: Window) -> bool {
-            false
+            self.terminal.get()
         }
         fn begin_paste(&self, _: &str) -> Result<(), ClipboardError> {
             self.at("begin");
@@ -503,6 +591,21 @@ mod tests {
         fn copy_private(&self, _: &str) -> Result<(), ClipboardError> {
             self.at("copy");
             self.copy.get()
+        }
+        fn begin_capture(&self) -> Result<(), ClipboardError> {
+            self.at("capture-begin");
+            self.begin.get()
+        }
+        fn send_copy(&self) -> Sent {
+            self.at("send-copy");
+            self.sent.get()
+        }
+        fn read_capture(&self, _: &()) -> Option<String> {
+            self.selected.get().map(String::from)
+        }
+        fn end_capture(&self, _: &()) -> RestoreOutcome {
+            self.at("capture-end");
+            RestoreOutcome::Restored
         }
         fn pause(&self, d: Duration) {
             // The step after the clipboard is set (the 10 ms settle) is where the world can
@@ -530,6 +633,59 @@ mod tests {
             process_id: 7,
             thread_id: 8,
         })
+    }
+
+    #[test]
+    fn captures_the_selection_and_puts_the_clipboard_back() {
+        let f = Fake::new();
+        f.selected.set(Some("Kubernetes"));
+        assert_eq!(capture_selection(&f), Selection::Text("Kubernetes".into()));
+        assert!(f.did("send-copy") && f.did("capture-end"));
+    }
+
+    #[test]
+    fn no_selection_is_nothing_and_still_restores() {
+        let f = Fake::new();
+        assert_eq!(capture_selection(&f), Selection::Nothing);
+        assert!(f.did("capture-end"));
+    }
+
+    #[test]
+    fn never_sends_ctrl_c_to_a_terminal_or_our_own_window() {
+        let f = Fake::new();
+        f.terminal.set(true);
+        assert!(matches!(capture_selection(&f), Selection::Unavailable(_)));
+        assert!(!f.did("send-copy") && !f.did("capture-begin"));
+        let f = Fake::new();
+        f.own.set(true);
+        assert!(matches!(capture_selection(&f), Selection::Unavailable(_)));
+        assert!(!f.did("send-copy"));
+    }
+
+    #[test]
+    fn unreachable_or_unknown_windows_are_not_read() {
+        for reach in [Reach::Blocked, Reach::Unknown] {
+            let f = Fake::new();
+            f.reach.set(reach);
+            assert!(matches!(capture_selection(&f), Selection::Unavailable(_)));
+            assert!(!f.did("send-copy"));
+        }
+        let f = Fake::new();
+        f.front.set(None);
+        assert!(matches!(capture_selection(&f), Selection::Unavailable(_)));
+    }
+
+    #[test]
+    fn a_busy_clipboard_or_blocked_keys_report_unavailable() {
+        let f = Fake::new();
+        f.begin.set(Err(ClipboardError::Busy));
+        assert!(matches!(capture_selection(&f), Selection::Unavailable(_)));
+        assert!(!f.did("send-copy"));
+        let f = Fake::new();
+        f.sent.set(Sent::Blocked);
+        f.selected.set(Some("stale"));
+        assert!(matches!(capture_selection(&f), Selection::Unavailable(_)));
+        assert!(f.did("capture-end"));
     }
 
     #[test]

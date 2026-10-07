@@ -430,6 +430,74 @@ pub fn copy_text(owner: HWND, text: &str, private: bool) -> Result<(), Clipboard
     replace(&refs(&items)).map_err(|_| ClipboardError::Failed)
 }
 
+/// The clipboard as it was before a selection was copied out of another window.
+pub struct Capture {
+    saved: Saved,
+    before: u32,
+    seen: std::cell::Cell<u32>,
+}
+
+/// Longest selection read, in bytes of UTF-16. A dictionary word is at most 100 characters.
+const CAPTURE_MAX: usize = 1024;
+/// How long to wait for the target to answer Ctrl+C.
+const CAPTURE_WAIT: Duration = Duration::from_millis(400);
+
+/// Snapshots the clipboard before a Ctrl+C is sent to another window.
+pub fn begin_capture(owner: HWND) -> Result<Capture, ClipboardError> {
+    let _open = Open::new(owner).ok_or(ClipboardError::Busy)?;
+    Ok(Capture {
+        saved: snapshot(),
+        before: sequence(),
+        seen: std::cell::Cell::new(0),
+    })
+}
+
+/// Waits for the clipboard to change and returns its text, or `None` if nothing was copied
+/// (no selection) or it holds no short text.
+pub fn read_capture(owner: HWND, c: &Capture) -> Option<String> {
+    let start = std::time::Instant::now();
+    while sequence() == c.before {
+        if start.elapsed() >= CAPTURE_WAIT {
+            return None;
+        }
+        sleep(Duration::from_millis(10));
+    }
+    // Some targets write the clipboard in more than one step.
+    sleep(Duration::from_millis(30));
+    let _open = Open::new(owner)?;
+    c.seen.set(sequence());
+    let bytes = read_global(CF_UNICODETEXT, CAPTURE_MAX).ok()?;
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| u16::from_le_bytes(*b))
+        .take_while(|&u| u != 0)
+        .collect();
+    String::from_utf16(&units).ok()
+}
+
+/// Puts the clipboard back as `begin_capture` found it, unless something else was copied
+/// since the selection landed on it.
+pub fn end_capture(owner: HWND, c: &Capture) -> RestoreOutcome {
+    let Some(_open) = Open::new(owner) else {
+        return RestoreOutcome::Busy;
+    };
+    let seen = c.seen.get();
+    let now = sequence();
+    if now == c.before {
+        return RestoreOutcome::Restored; // nothing was copied
+    }
+    if seen == 0 || now != seen {
+        return RestoreOutcome::Changed;
+    }
+    match replace(&refs_saved(&c.saved)) {
+        Ok(()) if c.saved.lossy => RestoreOutcome::Lossy,
+        Ok(()) => RestoreOutcome::Restored,
+        Err(_) => RestoreOutcome::Failed,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

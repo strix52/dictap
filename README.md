@@ -48,7 +48,7 @@ We built it after using [OpenWhispr](https://github.com/OpenWhispr/openwhispr) o
 - **History with Retry.** Each dictation is saved locally before it's pasted. Failed recordings are kept and can be retried with one click.
 - **Copy last transcription** from the tray menu if the text did not reach your text box.
 - **Clipboard left alone.** dictap pastes via the clipboard, then restores what was there when it safely can (best effort; if the clipboard changed meanwhile, your newer copy wins). Dictated text is kept out of <kbd>Win</kbd> + <kbd>V</kbd> history and cloud clipboard.
-- **Custom dictionary** for names and jargon (`Kubernetes`, `PostgreSQL`). dictap sends up to 100 words per dictation, newest first. Edit it in the app or with [`dictap dict`](#dictionary-from-the-command-line).
+- **Custom dictionary** for names and jargon (`Kubernetes`, `PostgreSQL`). dictap sends up to 100 words per dictation, newest first. Edit it in the app or with [`dictap dict`](#dictionary-from-the-command-line). To add a word you're looking at, select it in any app and press the [add-word shortcut](#add-a-word-from-a-selection).
 - **Cancel** a slow transcription by pressing the hotkey twice. A countdown warns you before the 9:45 recording limit.
 - **API key in Windows Credential Manager**, not in a file.
 - **Per-user install, no admin.** Start menu entry (so Start search and Raycast find it), start with Windows, uninstall from Settings › Apps.
@@ -76,6 +76,16 @@ dictap runs in the tray. Choose **No** at the install prompt, or pass `--portabl
 
 **Update:** run the new `dictap.exe`; it replaces the installed copy and keeps your data.
 **Uninstall:** Settings › Apps › Installed apps › dictap. It asks whether to keep your history and key.
+
+## Add a word from a selection
+
+Set a shortcut under Settings › Dictation › Add word shortcut, for example <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>D</kbd>. It is off until you set one, and it needs a key as well as modifiers.
+
+Select a word or short phrase in any app and press the shortcut. dictap sends <kbd>Ctrl</kbd> + <kbd>C</kbd> to the window in front, reads the copied text, puts your previous clipboard back, and adds the text to the dictionary. The overlay says `Added to the dictionary: <word>`, or `Already in the dictionary: <word>`.
+
+- It refuses a selection that is empty, longer than 100 characters, or spans lines.
+- It does nothing during a dictation or a paste, in dictap's own windows, in terminals (where <kbd>Ctrl</kbd> + <kbd>C</kbd> would interrupt the running program), or in windows running as administrator.
+- The copy is an ordinary <kbd>Ctrl</kbd> + <kbd>C</kbd>, so Windows clipboard history (<kbd>Win</kbd> + <kbd>V</kbd>) records the selected text. dictap never writes it to its log.
 
 ## Dictionary from the command line
 
