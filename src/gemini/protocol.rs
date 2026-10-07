@@ -303,6 +303,11 @@ impl Transcript {
         }
     }
 
+    /// Whether any transcript text (final or interim) has been recorded.
+    pub fn is_empty(&self) -> bool {
+        self.finals.is_empty() && self.interim.is_empty()
+    }
+
     #[cfg(test)]
     pub fn empty_finals(&self) -> u32 {
         self.empty_finals

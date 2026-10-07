@@ -35,9 +35,12 @@ const FRAMES_PER_PASS: usize = 10;
 const KEEPALIVE: Duration = Duration::from_secs(15);
 /// How long the end-of-stream message may take to leave this machine.
 const END_DRAIN_WAIT: Duration = Duration::from_secs(5);
-/// After the end of stream has been flushed, how long to wait for more transcript before
-/// giving up on a server that neither closes nor sends `generationComplete`.
-const FINAL_WAIT: Duration = Duration::from_secs(3);
+/// Maximum time to wait after the end of stream has been flushed before giving up.
+const FINAL_MAX_WAIT: Duration = Duration::from_millis(2500);
+/// Silence window after the end of stream or after incoming text fragments before concluding.
+const FINAL_QUIET_GAP: Duration = Duration::from_millis(400);
+/// If no transcript has arrived at all yet, wait up to this long for the initial words.
+const FINAL_EMPTY_WAIT: Duration = Duration::from_millis(1200);
 /// Any other write that stays unfinished this long means the connection is dead.
 const WRITE_STALL: Duration = Duration::from_secs(10);
 const TICK: Duration = Duration::from_millis(10);
@@ -480,6 +483,7 @@ struct Stream<'a, S: Read + Write> {
     end_accepted: bool,
     /// Set once the end of stream has been flushed; the final wait runs from here.
     final_deadline: Option<Instant>,
+    quiet_deadline: Option<Instant>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -510,6 +514,7 @@ fn drive<S: Read + Write>(
         end_queued: None,
         end_accepted: false,
         final_deadline: None,
+        quiet_deadline: None,
     };
     st.run(src, cancel, setup_deadline)
 }
@@ -595,7 +600,12 @@ impl<S: Read + Write> Stream<'_, S> {
                 .map_err(|e| Failure::Protocol(format!("Live message: {e}")))?;
             self.setup |= m.setup_complete;
             self.tr.apply(&m);
-            self.dirty |= m.interim.is_some() || m.final_text.is_some();
+            if m.interim.is_some() || m.final_text.is_some() {
+                self.dirty = true;
+                if self.end_accepted {
+                    self.quiet_deadline = Some(self.clock.now() + FINAL_QUIET_GAP);
+                }
+            }
         }
         Ok(false)
     }
@@ -627,21 +637,22 @@ impl<S: Read + Write> Stream<'_, S> {
             } else {
                 self.pending_since = None;
                 if self.end_accepted && self.final_deadline.is_none() {
-                    self.final_deadline = Some(now + FINAL_WAIT);
+                    self.final_deadline = Some(now + FINAL_MAX_WAIT);
+                    self.quiet_deadline = Some(now + if self.tr.is_empty() {
+                        FINAL_EMPTY_WAIT
+                    } else {
+                        FINAL_QUIET_GAP
+                    });
                 }
             }
 
             if let Some(at) = self.end_queued {
-                match self.final_deadline {
-                    Some(d) => {
-                        if now >= d {
-                            return Ok(());
-                        }
+                if let (Some(max_d), Some(quiet_d)) = (self.final_deadline, self.quiet_deadline) {
+                    if now >= max_d || now >= quiet_d {
+                        return Ok(());
                     }
-                    None if now.saturating_duration_since(at) > END_DRAIN_WAIT => {
-                        return Err(Failure::Timeout);
-                    }
-                    None => {}
+                } else if now.saturating_duration_since(at) > END_DRAIN_WAIT {
+                    return Err(Failure::Timeout);
                 }
                 self.clock.sleep(TICK);
             } else if !self.setup {
@@ -978,8 +989,12 @@ mod tests {
         assert_eq!(f.iter().filter(|s| **s == Sent::Audio).count(), 3);
         assert_eq!(f.iter().filter(|s| **s == Sent::End).count(), 1, "{f:?}");
         assert!(
-            r.clock.elapsed() >= FINAL_WAIT,
-            "generation completion cannot end the transcription wait"
+            r.clock.elapsed() >= FINAL_QUIET_GAP,
+            "quiet gap must elapse after the end flush"
+        );
+        assert!(
+            r.clock.elapsed() < FINAL_MAX_WAIT,
+            "must not wait up to the maximum ceiling when quiet"
         );
         // The transcript is never complete without evidence, however cleanly it ended.
         assert_eq!(
@@ -999,8 +1014,8 @@ mod tests {
         let src = Frames::new(&r.clock, vec![audio(), Pop::Closed]);
         assert_eq!(r.go(&src, &no_cancel()), Ok(()));
         let waited = r.clock.elapsed();
-        assert!(waited >= FINAL_WAIT, "{waited:?}");
-        assert!(waited < FINAL_WAIT + Duration::from_secs(1), "{waited:?}");
+        assert!(waited >= FINAL_QUIET_GAP, "{waited:?}");
+        assert!(waited < FINAL_MAX_WAIT, "{waited:?}");
     }
 
     #[test]
@@ -1009,7 +1024,33 @@ mod tests {
         r.serve(&[SETUP, HELLO, GEN]);
         let src = Frames::new(&r.clock, vec![audio(), Pop::Closed]);
         assert_eq!(r.go(&src, &no_cancel()), Ok(()));
-        assert!(r.clock.elapsed() >= FINAL_WAIT);
+        assert!(r.clock.elapsed() >= FINAL_QUIET_GAP);
+        assert!(r.clock.elapsed() < FINAL_MAX_WAIT);
+    }
+
+    #[test]
+    fn empty_stream_waits_for_initial_transcription() {
+        let mut r = rig();
+        r.serve(&[SETUP]);
+        let src = Frames::new(&r.clock, vec![audio(), Pop::Closed]);
+        assert_eq!(r.go(&src, &no_cancel()), Ok(()));
+        let waited = r.clock.elapsed();
+        assert!(waited >= FINAL_EMPTY_WAIT, "{waited:?}");
+        assert!(waited < FINAL_MAX_WAIT, "{waited:?}");
+        assert!(r.tr.is_empty());
+    }
+
+    #[test]
+    fn late_fragment_after_end_extends_quiet_wait() {
+        let mut r = rig();
+        r.serve(&[SETUP]);
+        r.after_end(&[HELLO]);
+        let src = Frames::new(&r.clock, vec![audio(), Pop::Closed]);
+        assert_eq!(r.go(&src, &no_cancel()), Ok(()));
+        let waited = r.clock.elapsed();
+        assert!(waited >= FINAL_QUIET_GAP, "{waited:?}");
+        assert!(waited < FINAL_MAX_WAIT, "{waited:?}");
+        assert_eq!(r.tr.text(), "Hello.");
     }
 
     #[test]
@@ -1101,7 +1142,7 @@ mod tests {
         let waited = r.clock.elapsed();
         assert!(waited >= END_DRAIN_WAIT, "{waited:?}");
         assert!(
-            waited < END_DRAIN_WAIT + FINAL_WAIT,
+            waited < END_DRAIN_WAIT + FINAL_MAX_WAIT,
             "the final wait must not have run: {waited:?}"
         );
         assert!(matches!(
