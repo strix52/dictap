@@ -1635,6 +1635,27 @@ impl<R: Runtime> Core<R> {
                     }
                 }
             }
+            Action::Suggestion { word, accept } => {
+                let words = [word];
+                let done = if accept {
+                    self.store
+                        .accept_suggestions(&words, self.now.unix_ms)
+                        .map(|c| !c.not_found.is_empty())
+                } else {
+                    self.store
+                        .reject_suggestions(&words)
+                        .map(|c| !c.not_found.is_empty())
+                };
+                match done {
+                    Ok(false) => Ok(ActionSuccess::Done),
+                    // Someone else got there first; the page refreshes either way.
+                    Ok(true) => Err(fail("That suggestion is already gone")),
+                    Err(e) => {
+                        log::error!("suggestion: {e}");
+                        Err(fail("Couldn't save the dictionary"))
+                    }
+                }
+            }
             Action::SetApiKey(k) => self.set_key(&k),
             Action::TestKey => match self.start_key_test(Some(id)) {
                 Ok(()) => {
@@ -3092,6 +3113,39 @@ mod tests {
             request: RequestId::next(),
             result: Ok(()),
         });
+    }
+
+    #[test]
+    fn a_suggestion_can_be_accepted_or_dismissed_from_the_page() {
+        let mut h = H::new();
+        h.core.store.suggest("Orca", None, 1).unwrap();
+        h.core.store.suggest("Zed", None, 1).unwrap();
+        let req = request(
+            &mut h,
+            Action::Suggestion {
+                word: "Orca".into(),
+                accept: true,
+            },
+        );
+        assert_eq!(reply_for(&h, req), vec![Ok(ActionSuccess::Done)]);
+        assert_eq!(h.core.store.dictionary().unwrap(), vec!["Orca".to_string()]);
+        let req = request(
+            &mut h,
+            Action::Suggestion {
+                word: "Zed".into(),
+                accept: false,
+            },
+        );
+        assert_eq!(reply_for(&h, req), vec![Ok(ActionSuccess::Done)]);
+        assert!(h.core.store.suggestions().unwrap().is_empty());
+        let req = request(
+            &mut h,
+            Action::Suggestion {
+                word: "Zed".into(),
+                accept: true,
+            },
+        );
+        assert!(reply_for(&h, req)[0].is_err());
     }
 
     #[test]

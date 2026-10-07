@@ -97,11 +97,15 @@ dictap dict add Kubernetes "Jane Doe"
 dictap dict remove Kubernetes
 dictap dict set --expect-rev 12 PostgreSQL Ayush     # replace the whole list
 Get-Content words.txt | dictap dict set -             # one word per line from stdin
+dictap dict suggestions [--json]                      # words dictap proposes
+dictap dict accept Kubernetes
+dictap dict reject Kubernetes
 ```
 
 - `list` prints one word per line, in the order dictap sends them. `--json` returns `{"rev":N,"budget":100,"words":[{"word","source","added_ms","active"}]}`. `budget` is how many words dictap sends per dictation, and `active` is false for words past it.
 - `add`, `remove` and `set` print one line per change (`added`, `exists`, `removed`, `not found`) and end with `rev N`, the revision after that write. A word repeated in one command is reported once. `set` also lists what it removed, so the output doubles as a backup.
 - Add `--json` to `add`, `remove` or `set` for `{"rev":N,"added":[],"exists":[],"removed":[],"not_found":[]}`. `set` fills only `added` and `removed`.
+- `suggestions` lists proposed words, most often seen first. `accept` adds them to the dictionary as `learned` words, which go after your own words when the 100-word budget is full. `reject` hides a word for good. `--json` returns `{"rev":N,"suggestions":[{"word","heard","count","first_ms","last_ms"}]}` for `suggestions`, `{"rev":N,"accepted":[],"exists":[],"not_found":[]}` for `accept` and `{"rev":N,"rejected":[],"not_found":[]}` for `reject`. Nothing proposes words yet, so the list is empty; the Dictionary page shows up to three suggestions with Add and Dismiss buttons once there are some. Suggestions are never sent to Gemini.
 - `dictap dict help` (also `--help` and `-h`) prints usage and exits 0, as does `dictap help`. Neither opens the app.
 - `set` reads stdin only when you pass `-`, and refuses an empty list unless you add `--allow-empty`. With `--expect-rev N` it fails if the dictionary changed since revision N.
 - A word is 1 to 100 characters with no control characters. Quote a phrase to keep it as one word.

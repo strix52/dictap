@@ -131,6 +131,7 @@ enum Pending {
     Copy(i64),
     Settings,
     Dictionary,
+    Suggestion,
     Autostart,
     Key,
     TestKey,
@@ -288,6 +289,10 @@ enum Hit {
     TestKey,
     Import,
     Field(usize),
+    /// Add the suggested word at this index.
+    Accept(usize),
+    /// Dismiss the suggested word at this index.
+    Dismiss(usize),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -693,6 +698,8 @@ struct App {
     settings: Settings,
     autostart: bool,
     words: Vec<String>,
+    /// Words dictap proposes adding; the Dictionary page shows the first few.
+    suggestions: Vec<store::Suggestion>,
     hotkey_error: bool,
     /// Why the add-word shortcut was refused.
     add_word_error: Option<&'static str>,
@@ -831,6 +838,7 @@ fn apply_result(r: ActionResult) {
         (Pending::Settings, Err(_)) if unchanged => revert(Pending::Settings),
         (Pending::Dictionary, Err(_)) if unchanged => revert(Pending::Dictionary),
         (Pending::Dictionary, Ok(_)) if unchanged => reload_dictionary(),
+        (Pending::Suggestion, _) => dictionary_changed(),
         (Pending::Autostart, Err(_)) => revert(Pending::Autostart),
         (Pending::Key, Ok(ActionSuccess::KeySaved { test_started: true })) => {
             if unchanged && let Some(edit) = with(|a| a.edits.key) {
@@ -896,9 +904,18 @@ fn reload_dictionary() {
     ui::set_text(edit, &words.join("\r\n"));
 }
 
-/// From the ipc thread: the dictionary was changed elsewhere (the CLI). Refreshes the page
-/// unless it holds unsaved edits or a save in flight, which merge on their own.
+/// Reloads the suggestions from the database.
+fn reload_suggestions() {
+    let list = with(|a| a.store.as_ref().and_then(|s| s.suggestions().ok())).flatten();
+    if let Some(list) = list {
+        with(|a| a.suggestions = list);
+    }
+}
+
+/// The dictionary or its suggestions were changed (by the CLI, or by this page). Refreshes
+/// the page unless it holds unsaved edits or a save in flight, which merge on their own.
 pub fn dictionary_changed() {
+    reload_suggestions();
     let idle = with(|a| {
         let (_, added, removed) = dictionary_edit(&a.words, &ui::get_text(a.edits.words));
         added.is_empty()
@@ -907,8 +924,8 @@ pub fn dictionary_changed() {
     });
     if idle == Some(true) {
         reload_dictionary();
-        refresh();
     }
+    refresh();
 }
 
 /// Compares the edit box with the loaded list. Returns the list the text now describes and
@@ -1297,8 +1314,13 @@ fn create(page: Page) -> windows::core::Result<()> {
         let _ = unsafe { ShowWindow(h, SW_HIDE) };
         h
     };
-    let words = crate::store::Store::open_read(db)
-        .and_then(|s| s.dictionary())
+    let (words, suggestions) = crate::store::Store::open_read(db)
+        .map(|s| {
+            (
+                s.dictionary().unwrap_or_default(),
+                s.suggestions().unwrap_or_default(),
+            )
+        })
         .unwrap_or_default();
     let edits = Edits {
         search: mk("", single, ID_SEARCH, "Search"),
@@ -1390,6 +1412,7 @@ fn create(page: Page) -> windows::core::Result<()> {
             settings,
             autostart: crate::autostart::enabled(),
             words,
+            suggestions,
             hotkey_error: false,
             add_word_error: None,
             key_note: None,
@@ -1799,6 +1822,12 @@ fn click(hit: Hit) {
         }
         Hit::Import => {
             request(Action::ImportOpenWhispr, Pending::Other);
+        }
+        Hit::Accept(i) | Hit::Dismiss(i) => {
+            let accept = matches!(hit, Hit::Accept(_));
+            if let Some(Some(word)) = with(|a| a.suggestions.get(i).map(|s| s.word.clone())) {
+                request(Action::Suggestion { word, accept }, Pending::Suggestion);
+            }
         }
         Hit::List | Hit::Row(_) | Hit::Thumb | Hit::Field(_) => {}
     }
@@ -2622,6 +2651,85 @@ impl App {
         self.place(self.edits.detail, (edit.h > 20.0).then_some(edit));
     }
 
+    /// The suggestions strip at the top of the Dictionary card. Returns its height.
+    fn suggested(&mut self, p: &mut Painter, card: R) -> f32 {
+        const SHOWN: usize = 3;
+        const ROW: f32 = 52.0;
+        if self.suggestions.is_empty() {
+            return 0.0;
+        }
+        let n = self.suggestions.len();
+        let more = if n > SHOWN {
+            format!(" · {} more: run dictap dict suggestions", n - SHOWN)
+        } else {
+            String::new()
+        };
+        p.text(
+            &format!("Suggested{more}"),
+            self.fonts.get(F::Small),
+            INK3,
+            r(card.x + 18.0, card.y + 12.0, card.w - 36.0, 18.0),
+            LINE1,
+        );
+        let top = card.y + 34.0;
+        for i in 0..n.min(SHOWN) {
+            let y = top + ROW * i as f32;
+            let (word, note) = {
+                let s = &self.suggestions[i];
+                let seen = if s.count == 1 {
+                    "seen once".to_string()
+                } else {
+                    format!("seen {} times", s.count)
+                };
+                let note = match &s.heard {
+                    Some(h) => format!("heard \u{201C}{h}\u{201D} · {seen}"),
+                    None => seen,
+                };
+                (s.word.clone(), note)
+            };
+            let dismiss = self.button(
+                p,
+                card.right() - 18.0,
+                y + 5.0,
+                "Dismiss",
+                None,
+                Kind::Ghost,
+                Hit::Dismiss(i),
+            );
+            let add = self.button(
+                p,
+                dismiss.x - 8.0,
+                y + 5.0,
+                "Add",
+                None,
+                Kind::Secondary,
+                Hit::Accept(i),
+            );
+            let tw = add.x - card.x - 36.0;
+            p.text(
+                &word,
+                self.fonts.get(F::Body),
+                INK,
+                r(card.x + 18.0, y, tw, 22.0),
+                LINE1,
+            );
+            p.text(
+                &note,
+                self.fonts.get(F::Small),
+                INK3,
+                r(card.x + 18.0, y + 22.0, tw, 18.0),
+                LINE1,
+            );
+        }
+        let used = 34.0 + ROW * n.min(SHOWN) as f32;
+        p.fill(
+            r(card.x + 18.0, card.y + used + 2.0, card.w - 36.0, 1.0),
+            0.0,
+            LINE,
+        );
+        used + 8.0
+    }
+
     fn dictionary(&mut self, p: &mut Painter, w: f32, h: f32) {
         let n = self.words.len();
         let count = if n == 1 {
@@ -2644,7 +2752,9 @@ impl App {
             h - BODY_TOP - PAD + 4.0,
         );
         p.fill(card, 12.0, CARD);
-        self.place(self.edits.words, Some(card.inset(18.0, 14.0)));
+        let strip = self.suggested(p, card);
+        let list = r(card.x, card.y + strip, card.w, card.h - strip);
+        self.place(self.edits.words, Some(list.inset(18.0, 14.0)));
     }
 
     fn settings_page(&mut self, p: &mut Painter, w: f32, h: f32) {

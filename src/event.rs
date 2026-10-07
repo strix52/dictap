@@ -108,6 +108,11 @@ pub enum Action {
         added: Vec<String>,
         removed: Vec<String>,
     },
+    /// Accept a suggested word into the dictionary, or dismiss it for good.
+    Suggestion {
+        word: String,
+        accept: bool,
+    },
     SetApiKey(String),
     TestKey,
     ImportOpenWhispr,
