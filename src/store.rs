@@ -54,6 +54,12 @@ pub fn clean_word(w: &str) -> Option<&str> {
     ((1..=MAX_WORD_CHARS).contains(&n) && !w.chars().any(char::is_control)).then_some(w)
 }
 
+/// Whether two words are the same entry. The table folds ASCII case only (`COLLATE NOCASE`),
+/// so this must too: "Élan" and "élan" are different words there.
+pub fn same_word(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
 /// One dictionary word with its metadata, in active order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DictEntry {
@@ -70,6 +76,8 @@ pub struct DictChange {
     pub added: Vec<String>,
     /// Removed words as they were stored.
     pub removed: Vec<String>,
+    /// The dictionary revision right after this write, read inside its transaction.
+    pub rev: i64,
 }
 
 #[derive(Debug)]
@@ -149,16 +157,20 @@ impl Store {
         let mut conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(2))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        // Checked inside the lock: the app and the CLI may both open a fresh database.
-        let tx = Transaction::new(&mut conn, TransactionBehavior::Immediate)?;
-        let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        // A current database needs no write lock, so a read never waits on a writer.
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if version < 2 {
-            if version == 0 {
-                tx.execute_batch(SCHEMA_V1)?;
+            // Checked again inside the lock: the app and the CLI may both open a fresh database.
+            let tx = Transaction::new(&mut conn, TransactionBehavior::Immediate)?;
+            let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            if version < 2 {
+                if version == 0 {
+                    tx.execute_batch(SCHEMA_V1)?;
+                }
+                tx.execute_batch(MIGRATE_V2)?;
             }
-            tx.execute_batch(MIGRATE_V2)?;
+            tx.commit()?;
         }
-        tx.commit()?;
         Ok(Store { conn })
     }
 
@@ -506,10 +518,7 @@ impl Store {
 
     /// The dictionary revision: bumped by every write that changes a word.
     pub fn dict_rev(&self) -> rusqlite::Result<i64> {
-        Ok(self
-            .meta("dict_rev")?
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0))
+        read_rev(&self.conn)
     }
 
     /// The words sent to Gemini: manual and imported words first, then learned ones, newest
@@ -576,6 +585,7 @@ impl Store {
         if !change.added.is_empty() || !change.removed.is_empty() {
             bump_rev(&tx)?;
         }
+        change.rev = read_rev(&tx)?;
         tx.commit()?;
         Ok(change)
     }
@@ -603,7 +613,7 @@ impl Store {
         };
         let mut change = DictChange::default();
         for w in existing {
-            if !wanted.iter().any(|k| k.to_lowercase() == w.to_lowercase()) {
+            if !wanted.iter().any(|k| same_word(k, &w)) {
                 tx.execute("DELETE FROM dictionary WHERE word = ?1", [&w])?;
                 change.removed.push(w);
             }
@@ -616,6 +626,7 @@ impl Store {
         if !change.added.is_empty() || !change.removed.is_empty() {
             bump_rev(&tx)?;
         }
+        change.rev = read_rev(&tx)?;
         tx.commit()?;
         Ok(change)
     }
@@ -672,6 +683,15 @@ fn insert_word(conn: &Connection, word: &str, source: &str, now_ms: i64) -> rusq
         "INSERT OR IGNORE INTO dictionary (word, source, added_ms) VALUES (?1, ?2, ?3)",
         params![word, source, now_ms],
     )? == 1)
+}
+
+fn read_rev(conn: &Connection) -> rusqlite::Result<i64> {
+    let v: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = 'dict_rev'", [], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    Ok(v.and_then(|v| v.parse().ok()).unwrap_or(0))
 }
 
 fn bump_rev(conn: &Connection) -> rusqlite::Result<()> {
@@ -842,6 +862,19 @@ pub mod tests {
         // Opening again changes nothing.
         drop(s);
         assert_eq!(Store::open(&path).unwrap().dictionary().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn opening_a_current_database_does_not_wait_for_a_writer() {
+        let (s, dir) = temp_store();
+        s.edit_dictionary(&["Ayush".to_string()], &[], 1).unwrap();
+        let writer = Connection::open(dir.join("t.db")).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let t = std::time::Instant::now();
+        let reader = Store::open(&dir.join("t.db")).unwrap();
+        assert_eq!(reader.dictionary().unwrap(), ["Ayush"]);
+        assert!(t.elapsed() < std::time::Duration::from_millis(1500));
+        writer.execute_batch("ROLLBACK").unwrap();
     }
 
     #[test]

@@ -89,11 +89,15 @@ dictap dict set --expect-rev 12 PostgreSQL Ayush     # replace the whole list
 Get-Content words.txt | dictap dict set -             # one word per line from stdin
 ```
 
-- `list` prints one word per line, in the order dictap sends them. `--json` returns `{"rev":N,"words":[{"word","source","added_ms","active"}]}`. `active` is false for words past the 100 dictap sends per dictation.
-- `add`, `remove` and `set` print one line per change (`added`, `exists`, `removed`, `not found`) and end with `rev N`. `set` also lists what it removed, so the output doubles as a backup.
+- `list` prints one word per line, in the order dictap sends them. `--json` returns `{"rev":N,"budget":100,"words":[{"word","source","added_ms","active"}]}`. `budget` is how many words dictap sends per dictation, and `active` is false for words past it.
+- `add`, `remove` and `set` print one line per change (`added`, `exists`, `removed`, `not found`) and end with `rev N`, the revision after that write. A word repeated in one command is reported once. `set` also lists what it removed, so the output doubles as a backup.
+- Add `--json` to `add`, `remove` or `set` for `{"rev":N,"added":[],"exists":[],"removed":[],"not_found":[]}`. `set` fills only `added` and `removed`.
+- `dictap dict help` (also `--help` and `-h`) prints usage and exits 0, as does `dictap help`. Neither opens the app.
 - `set` reads stdin only when you pass `-`, and refuses an empty list unless you add `--allow-empty`. With `--expect-rev N` it fails if the dictionary changed since revision N.
 - A word is 1 to 100 characters with no control characters. Quote a phrase to keep it as one word.
 - Exit codes: 0 done, 1 bad usage, 2 database error or busy, 3 revision conflict. Errors go to stderr.
+
+Windows PowerShell 5.1 pipes non-ASCII text as `?` unless you first run `$OutputEncoding = [Text.UTF8Encoding]::new()`. PowerShell 7 needs nothing.
 
 Output goes to a pipe or file directly, which is how an agent's subprocess captures it. dictap.exe is a Windows GUI program, so at an interactive PowerShell or cmd prompt the shell doesn't wait for it and the prompt can reappear before the output. Piping it (`dictap dict list | more`) makes the shell wait.
 

@@ -12,12 +12,28 @@ pub const EXIT_CONFLICT: i32 = 3;
 
 const USAGE: &str = "\
 usage: dictap dict list [--json]
-       dictap dict add <word>...
-       dictap dict remove <word>...
-       dictap dict set [--expect-rev N] [--allow-empty] (<word>... | -)
+       dictap dict add [--json] <word>...
+       dictap dict remove [--json] <word>...
+       dictap dict set [--json] [--expect-rev N] [--allow-empty] (<word>... | -)
+       dictap dict help
 
-Words are 1 to 100 characters. Quote a phrase to keep it as one word.
-`set -` reads one word per line from stdin.";
+Words are 1 to 100 characters. Quote a phrase to keep it as one word, and put `--`
+before a word that starts with `-`. `set -` reads one word per line from stdin.
+A word repeated in one command is reported once.
+
+Every write ends with `rev N`, the dictionary revision after that write. Pass it to
+`set --expect-rev` to refuse the change if the dictionary has changed since.
+With --json, `list` prints {rev, budget, words}. `add`, `remove` and `set` print
+{rev, added, exists, removed, not_found}; `set` fills only added and removed.
+
+Exit codes: 0 ok, 1 usage, 2 database error or busy, 3 revision conflict.";
+
+const TOP_USAGE: &str = "\
+usage: dictap                   start dictap
+       dictap dict <command>    list and edit the dictionary from a script
+       dictap help              show this message
+
+Run `dictap dict help` for the dictionary commands.";
 
 #[derive(Debug, PartialEq)]
 pub enum Words {
@@ -27,16 +43,28 @@ pub enum Words {
 
 #[derive(Debug, PartialEq)]
 pub enum Cmd {
+    Help,
     List {
         json: bool,
     },
-    Add(Vec<String>),
-    Remove(Vec<String>),
+    Add {
+        words: Vec<String>,
+        json: bool,
+    },
+    Remove {
+        words: Vec<String>,
+        json: bool,
+    },
     Set {
         expect_rev: Option<i64>,
         allow_empty: bool,
         words: Words,
+        json: bool,
     },
+}
+
+fn is_help(a: &str) -> bool {
+    matches!(a, "help" | "--help" | "-h")
 }
 
 /// Whether `args` (the process arguments after the program name) ask for the CLI.
@@ -44,9 +72,26 @@ pub fn wants_cli(args: &[String]) -> bool {
     args.first().is_some_and(|a| a == "dict")
 }
 
+/// `dictap help`, `--help` or `-h` on its own: print usage instead of starting the app.
+pub fn wants_top_help(args: &[String]) -> bool {
+    args.len() == 1 && is_help(&args[0])
+}
+
+pub fn print_top_help() {
+    print_out(&format!("{TOP_USAGE}\n"));
+}
+
 /// Parses the arguments after `dict`. The error is a message for stderr.
 pub fn parse(args: &[String]) -> Result<Cmd, String> {
     let (name, rest) = args.split_first().ok_or("missing command")?;
+    if is_help(name)
+        || rest
+            .iter()
+            .take_while(|a| *a != "--")
+            .any(|a| a == "--help" || a == "-h")
+    {
+        return Ok(Cmd::Help);
+    }
     let mut flags_done = false;
     let (mut json, mut allow_empty, mut stdin) = (false, false, false);
     let mut expect_rev = None;
@@ -63,7 +108,7 @@ pub fn parse(args: &[String]) -> Result<Cmd, String> {
         }
         match (name.as_str(), a.as_str()) {
             (_, "--") => flags_done = true,
-            ("list", "--json") => json = true,
+            (_, "--json") => json = true,
             ("set", "--allow-empty") => allow_empty = true,
             ("set", "--expect-rev") => {
                 let v = it.next().ok_or("--expect-rev needs a number")?;
@@ -91,12 +136,13 @@ pub fn parse(args: &[String]) -> Result<Cmd, String> {
         "add" | "remove" if stdin => Err(format!("`{name}` doesn't read stdin; pass the words")),
         "add" if words.is_empty() => Err("`add` needs at least one word".into()),
         "remove" if words.is_empty() => Err("`remove` needs at least one word".into()),
-        "add" => Ok(Cmd::Add(words)),
-        "remove" => Ok(Cmd::Remove(words)),
+        "add" => Ok(Cmd::Add { words, json }),
+        "remove" => Ok(Cmd::Remove { words, json }),
         "set" if stdin && !words.is_empty() => Err("`set` takes words or `-`, not both".into()),
         "set" => Ok(Cmd::Set {
             expect_rev,
             allow_empty,
+            json,
             words: if stdin {
                 Words::Stdin
             } else {
@@ -141,13 +187,69 @@ pub struct Reply {
     pub changed: bool,
 }
 
-fn has(list: &[String], w: &str) -> bool {
-    list.iter().any(|k| k.to_lowercase() == w.to_lowercase())
+/// What a write did, one line per word in the order to print them.
+struct Report {
+    rev: i64,
+    lines: Vec<(&'static str, String)>,
 }
+
+impl Report {
+    fn new(rev: i64) -> Self {
+        Report {
+            rev,
+            lines: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, verb: &'static str, word: &str) {
+        self.lines.push((verb, word.to_string()));
+    }
+
+    /// Whether this word has a line already (a repeat in the same command).
+    fn mentions(&self, word: &str) -> bool {
+        self.lines.iter().any(|(_, w)| store::same_word(w, word))
+    }
+
+    fn render(&self, json: bool) -> String {
+        let mut out = String::new();
+        if json {
+            let of = |verb: &str| -> Vec<&str> {
+                self.lines
+                    .iter()
+                    .filter(|(v, _)| *v == verb)
+                    .map(|(_, w)| w.as_str())
+                    .collect()
+            };
+            out = serde_json::json!({
+                "rev": self.rev,
+                "added": of("added"),
+                "exists": of("exists"),
+                "removed": of("removed"),
+                "not_found": of("not found"),
+            })
+            .to_string();
+            out.push('\n');
+        } else {
+            for (verb, w) in &self.lines {
+                out.push_str(&format!("{verb} {w}\n"));
+            }
+            out.push_str(&format!("rev {}\n", self.rev));
+        }
+        out
+    }
+}
+
+fn has(list: &[String], w: &str) -> bool {
+    list.iter().any(|k| store::same_word(k, w))
+}
+
+/// A UTF-8 byte order mark, which some shells put at the start of piped text.
+const BOM: char = '\u{FEFF}';
 
 /// One word per line: stdin text to words. Blank lines are skipped.
 fn stdin_words(text: &str) -> Result<Vec<String>, Fail> {
     let mut out = Vec::new();
+    let text = text.strip_prefix(BOM).unwrap_or(text);
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
         match clean_word(line) {
             Some(w) => out.push(w.to_string()),
@@ -170,11 +272,11 @@ pub fn execute(
     now_ms: i64,
 ) -> Result<Reply, Fail> {
     let mut out = String::new();
-    let rev_line = |store: &Store, out: &mut String| -> Result<(), Fail> {
-        out.push_str(&format!("rev {}\n", store.dict_rev().map_err(db)?));
-        Ok(())
-    };
     match cmd {
+        Cmd::Help => Ok(Reply {
+            out: format!("{USAGE}\n"),
+            changed: false,
+        }),
         Cmd::List { json } => {
             let (rev, entries) = store.dictionary_entries(MAX_VOCAB).map_err(db)?;
             if json {
@@ -189,7 +291,8 @@ pub fn execute(
                         })
                     })
                     .collect();
-                out = serde_json::json!({ "rev": rev, "words": words }).to_string();
+                out = serde_json::json!({ "rev": rev, "budget": MAX_VOCAB, "words": words })
+                    .to_string();
                 out.push('\n');
             } else {
                 for e in &entries {
@@ -202,47 +305,39 @@ pub fn execute(
                 changed: false,
             })
         }
-        Cmd::Add(words) => {
+        Cmd::Add { words, json } => {
             let change = store.edit_dictionary(&words, &[], now_ms).map_err(db)?;
-            let mut seen: Vec<String> = Vec::new();
-            for w in words {
-                if has(&seen, &w) {
+            let mut report = Report::new(change.rev);
+            for w in &words {
+                if report.mentions(w) {
                     continue;
                 }
-                let verb = if has(&change.added, &w) {
+                let verb = if has(&change.added, w) {
                     "added"
                 } else {
                     "exists"
                 };
-                out.push_str(&format!("{verb} {w}\n"));
-                seen.push(w);
+                report.push(verb, w);
             }
-            rev_line(store, &mut out)?;
             Ok(Reply {
-                out,
+                out: report.render(json),
                 changed: !change.added.is_empty(),
             })
         }
-        Cmd::Remove(words) => {
+        Cmd::Remove { words, json } => {
             let change = store.edit_dictionary(&[], &words, now_ms).map_err(db)?;
-            let mut seen: Vec<String> = Vec::new();
-            for w in words {
-                if has(&seen, &w) {
+            let mut report = Report::new(change.rev);
+            for w in &words {
+                if report.mentions(w) {
                     continue;
                 }
-                match change
-                    .removed
-                    .iter()
-                    .find(|r| r.to_lowercase() == w.to_lowercase())
-                {
-                    Some(stored) => out.push_str(&format!("removed {stored}\n")),
-                    None => out.push_str(&format!("not found {w}\n")),
+                match change.removed.iter().find(|r| store::same_word(r, w)) {
+                    Some(stored) => report.push("removed", stored),
+                    None => report.push("not found", w),
                 }
-                seen.push(w);
             }
-            rev_line(store, &mut out)?;
             Ok(Reply {
-                out,
+                out: report.render(json),
                 changed: !change.removed.is_empty(),
             })
         }
@@ -250,6 +345,7 @@ pub fn execute(
             expect_rev,
             allow_empty,
             words,
+            json,
         } => {
             let words = match words {
                 Words::Args(w) => w,
@@ -264,7 +360,11 @@ pub fn execute(
                     "That would empty the dictionary. Pass --allow-empty if you mean it.".into(),
                 ));
             }
-            let DictChange { added, removed } = store
+            let DictChange {
+                added,
+                removed,
+                rev,
+            } = store
                 .replace_dictionary(&words, expect_rev, now_ms)
                 .map_err(|e| match e {
                     DictError::Conflict { current } => Fail::Conflict(format!(
@@ -274,15 +374,15 @@ pub fn execute(
                     )),
                     DictError::Db(e) => db(e),
                 })?;
+            let mut report = Report::new(rev);
             for w in &removed {
-                out.push_str(&format!("removed {w}\n"));
+                report.push("removed", w);
             }
             for w in &added {
-                out.push_str(&format!("added {w}\n"));
+                report.push("added", w);
             }
-            rev_line(store, &mut out)?;
             Ok(Reply {
-                out,
+                out: report.render(json),
                 changed: !added.is_empty() || !removed.is_empty(),
             })
         }
@@ -304,6 +404,10 @@ pub fn run(args: &[String]) -> i32 {
             return EXIT_USAGE;
         }
     };
+    if cmd == Cmd::Help {
+        print_out(&format!("{USAGE}\n"));
+        return 0;
+    }
     let dir = crate::data_dir();
     let _ = std::fs::create_dir_all(&dir);
     let store = match Store::open(&dir.join(format!("{}.db", crate::NAME))) {
@@ -346,7 +450,7 @@ fn print_err(text: &str) {
 fn write_to(which: windows::Win32::System::Console::STD_HANDLE, text: &str) {
     use windows::Win32::Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType};
     use windows::Win32::System::Console::{
-        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, SetConsoleOutputCP,
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, WriteConsoleW,
     };
     // SAFETY: plain handle queries.
     let redirected = unsafe { GetStdHandle(which) }.is_ok_and(|h| {
@@ -369,10 +473,14 @@ fn write_to(which: windows::Win32::System::Console::STD_HANDLE, text: &str) {
     // already have one.
     unsafe {
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
-        let _ = SetConsoleOutputCP(65001);
     }
-    if let Ok(mut con) = std::fs::OpenOptions::new().write(true).open("CONOUT$") {
-        let _ = con.write_all(text.as_bytes());
+    // UTF-16 straight to the console, so the parent window's code page isn't changed.
+    if let Ok(con) = std::fs::OpenOptions::new().write(true).open("CONOUT$") {
+        use std::os::windows::io::AsRawHandle;
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let handle = windows::Win32::Foundation::HANDLE(con.as_raw_handle());
+        // SAFETY: `handle` is the console handle `con` owns for the duration of the call.
+        let _ = unsafe { WriteConsoleW(handle, &wide, None, None) };
     }
 }
 
@@ -399,14 +507,24 @@ mod tests {
         assert_eq!(parse(&args("list --json")), Ok(Cmd::List { json: true }));
         assert_eq!(
             parse(&args("add Ayush Orca")),
-            Ok(Cmd::Add(vec!["Ayush".into(), "Orca".into()]))
+            Ok(Cmd::Add {
+                words: vec!["Ayush".into(), "Orca".into()],
+                json: false
+            })
         );
-        assert_eq!(parse(&args("remove x")), Ok(Cmd::Remove(vec!["x".into()])));
+        assert_eq!(
+            parse(&args("remove x")),
+            Ok(Cmd::Remove {
+                words: vec!["x".into()],
+                json: false
+            })
+        );
         assert_eq!(
             parse(&args("set --expect-rev 4 a b")),
             Ok(Cmd::Set {
                 expect_rev: Some(4),
                 allow_empty: false,
+                json: false,
                 words: Words::Args(vec!["a".into(), "b".into()])
             })
         );
@@ -415,6 +533,7 @@ mod tests {
             Ok(Cmd::Set {
                 expect_rev: None,
                 allow_empty: false,
+                json: false,
                 words: Words::Stdin
             })
         );
@@ -423,6 +542,7 @@ mod tests {
             Ok(Cmd::Set {
                 expect_rev: None,
                 allow_empty: true,
+                json: false,
                 words: Words::Args(vec![])
             })
         );
@@ -441,7 +561,6 @@ mod tests {
             "set --expect-rev",
             "set --expect-rev x a",
             "set - a",
-            "add --json a",
         ] {
             assert!(parse(&args(bad)).is_err(), "{bad:?}");
         }
@@ -455,14 +574,23 @@ mod tests {
     fn double_dash_allows_words_that_look_like_flags() {
         assert_eq!(
             parse(&args("add -- --json")),
-            Ok(Cmd::Add(vec!["--json".into()]))
+            Ok(Cmd::Add {
+                words: vec!["--json".into()],
+                json: false
+            })
         );
     }
 
     #[test]
     fn a_phrase_is_one_word() {
         let cmd = parse(&["add".into(), " Jane Doe ".into()]).unwrap();
-        assert_eq!(cmd, Cmd::Add(vec!["Jane Doe".into()]));
+        assert_eq!(
+            cmd,
+            Cmd::Add {
+                words: vec!["Jane Doe".into()],
+                json: false
+            }
+        );
     }
 
     #[test]
@@ -547,6 +675,102 @@ mod tests {
         let e = execute(&s, cmd, || Ok(format!("ok\n{}\n", "x".repeat(101))), 5).unwrap_err();
         assert_eq!(e.code(), EXIT_USAGE);
         assert!(s.dictionary().unwrap().is_empty());
+    }
+
+    #[test]
+    fn case_folds_ascii_only_like_the_table() {
+        let (s, _) = temp_store();
+        run_cmd(&s, "add \u{c9}lan").unwrap();
+        let r = run_cmd(&s, "set \u{c9}lan \u{e9}lan Ayush ayush").unwrap();
+        assert!(r.out.contains("added \u{e9}lan"), "{}", r.out);
+        assert_eq!(s.dictionary().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn the_printed_revision_is_the_one_the_write_made() {
+        let (s, _) = temp_store();
+        let r = run_cmd(&s, "add a").unwrap();
+        assert!(r.out.ends_with("rev 1\n"), "{}", r.out);
+        let r = run_cmd(&s, "add a").unwrap();
+        assert!(r.out.ends_with("rev 1\n"), "{}", r.out);
+        let r = run_cmd(&s, "remove a").unwrap();
+        assert!(r.out.ends_with("rev 2\n"), "{}", r.out);
+        let r = run_cmd(&s, "set b").unwrap();
+        assert!(r.out.ends_with("rev 3\n"), "{}", r.out);
+    }
+
+    #[test]
+    fn a_leading_byte_order_mark_is_dropped() {
+        let (s, _) = temp_store();
+        let cmd = parse(&args("set -")).unwrap();
+        execute(&s, cmd, || Ok("\u{feff}Ayush\nSam\n".into()), 5).unwrap();
+        assert_eq!(s.dictionary().unwrap(), ["Ayush", "Sam"]);
+    }
+
+    #[test]
+    fn help_is_a_command_not_an_error() {
+        for line in ["help", "--help", "-h", "add --help", "set -h"] {
+            assert_eq!(parse(&args(line)), Ok(Cmd::Help), "{line}");
+        }
+        let (s, _) = temp_store();
+        let r = run_cmd(&s, "help").unwrap();
+        assert!(r.out.starts_with("usage: dictap dict list"), "{}", r.out);
+        assert!(!r.changed);
+        // After `--`, -h is a word.
+        assert_eq!(
+            parse(&args("add -- -h")),
+            Ok(Cmd::Add {
+                words: vec!["-h".into()],
+                json: false
+            })
+        );
+    }
+
+    #[test]
+    fn top_level_help_does_not_start_the_app() {
+        assert!(wants_top_help(&args("--help")));
+        assert!(wants_top_help(&args("-h")));
+        assert!(wants_top_help(&args("help")));
+        assert!(!wants_top_help(&args("--history")));
+        assert!(!wants_top_help(&[]));
+    }
+
+    #[test]
+    fn writes_print_json() {
+        let (s, _) = temp_store();
+        run_cmd(&s, "add Orca").unwrap();
+        let r = run_cmd(&s, "add --json Ayush orca Jane Doe").unwrap();
+        let v: serde_json::Value = serde_json::from_str(&r.out).unwrap();
+        assert_eq!(v["rev"], 2);
+        assert_eq!(v["added"], serde_json::json!(["Ayush", "Jane", "Doe"]));
+        assert_eq!(v["exists"], serde_json::json!(["orca"]));
+        assert_eq!(v["removed"], serde_json::json!([]));
+        let r = run_cmd(&s, "remove --json ayush nobody").unwrap();
+        let v: serde_json::Value = serde_json::from_str(&r.out).unwrap();
+        assert_eq!(v["rev"], 3);
+        assert_eq!(v["removed"], serde_json::json!(["Ayush"]));
+        assert_eq!(v["not_found"], serde_json::json!(["nobody"]));
+        let r = run_cmd(&s, "set --json Orca Sam").unwrap();
+        let v: serde_json::Value = serde_json::from_str(&r.out).unwrap();
+        assert_eq!(v["added"], serde_json::json!(["Sam"]));
+        assert_eq!(v["removed"], serde_json::json!(["Jane", "Doe"]));
+    }
+
+    #[test]
+    fn list_json_reports_the_budget() {
+        let (s, _) = temp_store();
+        let r = run_cmd(&s, "list --json").unwrap();
+        let v: serde_json::Value = serde_json::from_str(&r.out).unwrap();
+        assert_eq!(v["budget"], MAX_VOCAB);
+    }
+
+    #[test]
+    fn a_repeat_in_one_command_is_reported_once() {
+        let (s, _) = temp_store();
+        let r = run_cmd(&s, "add Kubernetes kubernetes").unwrap();
+        assert_eq!(r.out, "added Kubernetes\nrev 1\n");
+        let r = run_cmd(&s, "remove kubernetes KUBERNETES").unwrap();
+        assert_eq!(r.out, "removed Kubernetes\nrev 2\n");
     }
 
     #[test]

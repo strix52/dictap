@@ -61,6 +61,10 @@ fn main() {
         if cli::wants_cli(&args) {
             std::process::exit(cli::run(&args[1..]));
         }
+        if cli::wants_top_help(&args) {
+            cli::print_top_help();
+            return;
+        }
     }
     if install::handle_args() {
         return;

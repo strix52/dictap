@@ -903,16 +903,16 @@ pub fn dictionary_changed() {
 }
 
 /// Compares the edit box with the loaded list. Returns the list the text now describes and
-/// the words added and removed, case-insensitive like the table. Lines that can't be stored
+/// the words added and removed, case-insensitive (ASCII only) like the table. Lines that can't be stored
 /// (too long, control characters) are ignored.
 fn dictionary_edit(loaded: &[String], text: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut now: Vec<String> = Vec::new();
     for w in text.lines().filter_map(crate::store::clean_word) {
-        if !now.iter().any(|k| k.to_lowercase() == w.to_lowercase()) {
+        if !now.iter().any(|k| crate::store::same_word(k, w)) {
             now.push(w.to_string());
         }
     }
-    let has = |list: &[String], w: &str| list.iter().any(|k| k.to_lowercase() == w.to_lowercase());
+    let has = |list: &[String], w: &str| list.iter().any(|k| crate::store::same_word(k, w));
     let added = now.iter().filter(|w| !has(loaded, w)).cloned().collect();
     let removed = loaded.iter().filter(|w| !has(&now, w)).cloned().collect();
     (now, added, removed)
