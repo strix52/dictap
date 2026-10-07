@@ -52,6 +52,12 @@ fn local_dir() -> PathBuf {
 
 fn main() {
     #[cfg(debug_assertions)]
+    if let Some(i) = std::env::args().position(|a| a == "--uia-probe") {
+        let rest: Vec<String> = std::env::args().skip(i + 1).collect();
+        win::uia_probe::run(&rest);
+        return;
+    }
+    #[cfg(debug_assertions)]
     if std::env::args().any(|a| a == "--overlay-demo") {
         overlay_demo();
         return;
