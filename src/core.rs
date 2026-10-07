@@ -106,6 +106,8 @@ pub enum Effect {
     HistoryChanged,
     UiResult(ActionResult),
     SetChord(Chord),
+    /// Whether Escape cancels: on while a dictation is active.
+    EscapeArmed(bool),
 }
 
 pub trait Runtime {
@@ -205,6 +207,10 @@ impl Runtime for NativeRuntime {
             }
             Effect::SetChord(c) => {
                 crate::win::hook::set_chord(c);
+                Ok(())
+            }
+            Effect::EscapeArmed(on) => {
+                crate::win::hook::set_escape(on);
                 Ok(())
             }
         }
@@ -322,7 +328,7 @@ pub struct Core<R: Runtime = NativeRuntime> {
     next_job: u64,
     /// Rows saved without text while a worker for that session was still running.
     late_rows: HashMap<SessionId, i64>,
-    /// Cancelled starts whose capture may still leave a (worthless) WAV behind.
+    /// Cancelled or discarded sessions whose WAV is deleted once nothing holds it any more.
     discard: HashSet<SessionId>,
     /// Async UI requests awaiting their one reply: request → window generation.
     pending_ui: HashMap<RequestId, u64>,
@@ -330,6 +336,7 @@ pub struct Core<R: Runtime = NativeRuntime> {
     hud_owner: Option<HudOwner>,
     paste_pending: Option<SessionId>,
     tray_on: bool,
+    escape_on: bool,
     quit_by: Option<Instant>,
     now: Now,
 }
@@ -433,6 +440,7 @@ impl<R: Runtime> Core<R> {
             hud_owner: None,
             paste_pending: None,
             tray_on: false,
+            escape_on: false,
             quit_by: None,
             now,
         }
@@ -568,6 +576,11 @@ impl<R: Runtime> Core<R> {
             self.tray_on = on;
             self.fx(Effect::RecordingTray(on));
         }
+        let escape = !matches!(self.state, State::Idle);
+        if escape != self.escape_on {
+            self.escape_on = escape;
+            self.fx(Effect::EscapeArmed(escape));
+        }
     }
 
     fn history_changed(&mut self) {
@@ -584,6 +597,7 @@ impl<R: Runtime> Core<R> {
                     self.toggle();
                 }
             }
+            Event::Cancel => self.discard_active(),
             Event::Power(p) => {
                 log::info!("power: {p:?}");
                 match p {
@@ -795,6 +809,60 @@ impl<R: Runtime> Core<R> {
         self.present(owner, HudCommand::Hide);
     }
 
+    /// Escape: ends the active dictation and keeps nothing — no paste, no history row, no
+    /// audio. The WAV goes once the capture and any fallback request reading it are done.
+    fn discard_active(&mut self) {
+        let id = match std::mem::replace(&mut self.state, State::Idle) {
+            State::Idle => return,
+            s @ State::Starting { .. } => {
+                self.state = s;
+                self.cancel_start();
+                log::info!("core: start discarded");
+                return self.notice("Cancelled", Tone::Info);
+            }
+            State::Recording { ctx, cap, .. } => {
+                cap.stop();
+                drop(cap);
+                ctx.delivery.revoke();
+                ctx.cancel.store(true, Ordering::Release);
+                if self.settings.sounds {
+                    self.fx(Effect::Sound(false));
+                }
+                self.discard.insert(ctx.id);
+                ctx.id
+            }
+            State::Finishing(f) => {
+                f.ctx.delivery.revoke();
+                f.ctx.cancel.store(true, Ordering::Release);
+                self.discard.insert(f.ctx.id);
+                if matches!(f.capture, CaptureStatus::Terminal(_)) {
+                    self.reap(f.ctx.id);
+                }
+                f.ctx.id
+            }
+        };
+        log::info!("core {}: dictation discarded", id.0);
+        self.partial.clear();
+        self.present(HudOwner::Dictation(id), HudCommand::Hide);
+        self.notice("Cancelled", Tone::Info);
+    }
+
+    /// Deletes a discarded session's WAV unless a fallback request is still reading it (then
+    /// its result does this). Only called once the capture is terminal.
+    fn reap(&mut self, session: SessionId) {
+        if !self.discard.contains(&session) || self.fallback_running(session) {
+            return;
+        }
+        self.discard.remove(&session);
+        let _ = RealFs.remove(&self.dirs.spool_path(session));
+    }
+
+    fn fallback_running(&self, session: SessionId) -> bool {
+        self.jobs
+            .values()
+            .any(|e| matches!(e.purpose, Purpose::Fallback { session: s } if s == session))
+    }
+
     fn opened(&mut self, session: SessionId) {
         if self.active_id() != Some(session) || !matches!(self.state, State::Starting { .. }) {
             return;
@@ -915,8 +983,8 @@ impl<R: Runtime> Core<R> {
         }
         // Not ours any more (a start that was cancelled, or a late straggler).
         if report.audio != AudioState::Absent {
-            if self.discard.remove(&session) {
-                let _ = RealFs.remove(&self.dirs.spool_path(session));
+            if self.discard.contains(&session) {
+                self.reap(session);
             } else {
                 log::warn!(
                     "core {}: capture report for a finished session; startup recovery will pick up the audio",
@@ -1033,11 +1101,7 @@ impl<R: Runtime> Core<R> {
     }
 
     fn worker_outstanding(&self, session: SessionId) -> bool {
-        self.live_slot == Some(session)
-            || self
-                .jobs
-                .values()
-                .any(|e| matches!(e.purpose, Purpose::Fallback { session: s } if s == session))
+        self.live_slot == Some(session) || self.fallback_running(session)
     }
 
     // ---------------------------------------------------------------- finishing
@@ -1333,8 +1397,12 @@ impl<R: Runtime> Core<R> {
                     f.provider = ProviderStage::Ready(batch_outcome(result, &partial));
                     return self.advance();
                 }
-                let late = batch_outcome(result, "");
-                self.settle_late(session, Some(&late));
+                if self.discard.contains(&session) {
+                    self.reap(session);
+                } else {
+                    let late = batch_outcome(result, "");
+                    self.settle_late(session, Some(&late));
+                }
             }
             Purpose::Retry { row, audio } => {
                 self.retry_done(
@@ -2256,6 +2324,134 @@ mod tests {
             "Retry can still use the audio"
         );
         assert!(h.fx().pastes().is_empty());
+    }
+
+    // ------------------------------------------------------------ Escape discards
+
+    impl H {
+        /// Nothing of this dictation is left: no row, no WAV anywhere, no paste.
+        fn assert_nothing_kept(&self, id: SessionId) {
+            assert!(self.rows().is_empty(), "no history row");
+            assert!(!self.core.dirs.spool_path(id).exists(), "spool WAV deleted");
+            let failed = std::fs::read_dir(&self.core.paths.failed).unwrap().count();
+            assert_eq!(failed, 0, "nothing moved to failed");
+            assert!(self.fx().pastes().is_empty(), "nothing pasted");
+            assert!(self.core.discard.is_empty());
+            assert!(self.core.retiring.is_none());
+        }
+    }
+
+    #[test]
+    fn escape_while_starting_keeps_nothing() {
+        let mut h = H::new();
+        h.ev(Event::Toggle);
+        let id = h.id();
+        h.ev(Event::Cancel);
+        assert!(matches!(h.core.state, State::Idle));
+        h.captured(id, AudioState::Finalized);
+        h.assert_nothing_kept(id);
+    }
+
+    #[test]
+    fn escape_while_recording_keeps_nothing() {
+        let mut h = H::new();
+        let id = h.record();
+        h.ev(Event::LiveText {
+            session: id,
+            finals: "never mind".into(),
+            interim: String::new(),
+        });
+        h.ev(Event::Cancel);
+        assert!(matches!(h.core.state, State::Idle));
+        assert!(h.fx().captures[0].1.load(Ordering::Acquire), "capture stopped");
+        assert_eq!(h.fx().last_text().as_deref(), Some("Cancelled"));
+        // The workers report afterwards; none of it lands anywhere.
+        h.captured(id, AudioState::Finalized);
+        h.live(id, unconfirmed("never mind"));
+        h.assert_nothing_kept(id);
+        assert!(h.core.live_slot.is_none());
+    }
+
+    #[test]
+    fn escape_while_transcribing_before_the_capture_ended_keeps_nothing() {
+        let mut h = H::new();
+        let id = h.record();
+        h.ev(Event::Toggle);
+        h.ev(Event::Cancel);
+        assert!(matches!(h.core.state, State::Idle));
+        h.captured(id, AudioState::Finalized);
+        h.live(id, unconfirmed("too late"));
+        h.assert_nothing_kept(id);
+    }
+
+    #[test]
+    fn escape_while_transcribing_after_the_capture_ended_keeps_nothing() {
+        let mut h = H::new();
+        let id = h.record();
+        h.ev(Event::Toggle);
+        h.captured(id, AudioState::Finalized);
+        assert!(matches!(h.core.state, State::Finishing(_)));
+        h.ev(Event::Cancel);
+        assert!(!h.core.dirs.spool_path(id).exists(), "deleted at once");
+        h.live(id, unconfirmed("too late"));
+        h.assert_nothing_kept(id);
+    }
+
+    #[test]
+    fn escape_during_a_batch_fallback_deletes_the_wav_when_the_request_ends() {
+        let mut h = H::new();
+        let id = h.record();
+        h.ev(Event::Toggle);
+        h.live(
+            id,
+            TranscriptOutcome::Failed {
+                reason: Failure::Timeout,
+            },
+        );
+        h.captured(id, AudioState::Finalized);
+        let jobs = h.batch_jobs();
+        assert_eq!(jobs.len(), 1);
+        h.ev(Event::Cancel);
+        assert!(
+            h.core.dirs.spool_path(id).exists(),
+            "batch may still be reading it"
+        );
+        h.ev(Event::Batch {
+            job: jobs[0],
+            result: Ok(text("too late")),
+        });
+        h.assert_nothing_kept(id);
+        assert!(h.core.jobs.is_empty());
+    }
+
+    #[test]
+    fn escape_when_idle_does_nothing_and_is_only_armed_during_a_dictation() {
+        let mut h = H::new();
+        h.ev(Event::Cancel);
+        assert!(matches!(h.core.state, State::Idle));
+        let armed = |h: &H| {
+            h.fx()
+                .fx
+                .iter()
+                .filter_map(|e| match e {
+                    Effect::EscapeArmed(on) => Some(*on),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(armed(&h).is_empty());
+        let id = h.record();
+        assert_eq!(armed(&h), vec![true]);
+        h.ev(Event::Cancel);
+        assert_eq!(armed(&h), vec![true, false]);
+        h.captured(id, AudioState::Finalized);
+        h.live(id, unconfirmed("discarded"));
+        // A fresh dictation works normally afterwards.
+        let id2 = h.record();
+        h.ev(Event::Toggle);
+        h.live(id2, unconfirmed("hello"));
+        h.captured(id2, AudioState::Finalized);
+        assert_eq!(h.rows().len(), 1);
     }
 
     #[test]

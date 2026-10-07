@@ -23,6 +23,8 @@ use windows::core::w;
 
 pub const WM_APP_TOGGLE: u32 = WM_APP + 1;
 pub const WM_APP_SHOW: u32 = WM_APP + 2;
+/// From the keyboard hook: Escape during a dictation. (+3 and +4 are the tray's.)
+pub const WM_APP_CANCEL: u32 = WM_APP + 5;
 
 const CLASS: windows::core::PCWSTR = w!("dictap.ipc");
 
@@ -148,6 +150,7 @@ pub fn run(tx: Sender<Event>) -> windows::core::Result<()> {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_APP_TOGGLE => send(Event::Toggle),
+        WM_APP_CANCEL => send(Event::Cancel),
         WM_APP_SHOW => super::app::show(super::app::Page::from_index(wparam.0)),
         WM_POWERBROADCAST => match wparam.0 as u32 {
             PBT_APMSUSPEND => send(Event::Power(PowerEvent::Suspend)),

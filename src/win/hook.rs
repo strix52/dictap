@@ -5,7 +5,7 @@
 
 use crate::hotkey::{self, Chord, ChordMachine};
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -18,10 +18,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_QUIT, WM_SYSKEYDOWN,
 };
 
-use super::ipc::WM_APP_TOGGLE;
+use super::ipc::{WM_APP_CANCEL, WM_APP_TOGGLE};
 
 /// The active chord, packed. Written by the core on settings change, read by the callback.
 static CHORD: AtomicU64 = AtomicU64::new(0);
+
+/// Set by the core while a dictation is active: an unmodified Escape then cancels it.
+static ESCAPE: AtomicBool = AtomicBool::new(false);
+
+/// An Escape press we swallowed, so its key-up is swallowed too.
+static ESCAPE_HELD: AtomicBool = AtomicBool::new(false);
+
+const VK_ESCAPE: u16 = 0x1B;
+
+/// Ctrl, Alt and Win (either side) in `PHYSICAL`; Shift doesn't stop Escape cancelling.
+const NO_ESCAPE_MODS: u8 = 0b1111_0011;
 
 /// Marks input we inject so it's recognisable in other tools; our hook ignores all injected input.
 pub const INJECT_TAG: usize = 0x6765_6D64; // "gemd"
@@ -58,6 +69,26 @@ thread_local! {
 
 pub fn set_chord(chord: Chord) {
     CHORD.store(chord.pack(), Ordering::Relaxed);
+}
+
+/// Whether Escape cancels right now (a dictation is active).
+pub fn set_escape(on: bool) {
+    ESCAPE.store(on, Ordering::Relaxed);
+}
+
+/// Escape handling: whether to swallow this event, and whether it should cancel.
+fn escape(down: bool) -> (bool, bool) {
+    if down {
+        let modified = PHYSICAL.load(Ordering::Relaxed) & NO_ESCAPE_MODS != 0;
+        if ESCAPE.load(Ordering::Relaxed) && !modified {
+            // Repeats while held are swallowed but cancel only once.
+            let repeat = ESCAPE_HELD.swap(true, Ordering::Relaxed);
+            return (true, !repeat);
+        }
+        (ESCAPE_HELD.load(Ordering::Relaxed), false)
+    } else {
+        (ESCAPE_HELD.swap(false, Ordering::Relaxed), false)
+    }
 }
 
 /// Starts the hook thread; toggles are posted to `target`. Returns once the hook is in.
@@ -177,6 +208,18 @@ unsafe extern "system" fn callback(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                     PHYSICAL.fetch_or(bit, Ordering::Relaxed);
                 } else {
                     PHYSICAL.fetch_and(!bit, Ordering::Relaxed);
+                }
+            }
+            if vk == VK_ESCAPE {
+                let (swallow, cancel) = escape(down);
+                if cancel {
+                    let target = TARGET.with(Cell::get);
+                    // SAFETY: posting to our own window; failure only loses one cancel.
+                    let _ =
+                        unsafe { PostMessageW(Some(target), WM_APP_CANCEL, WPARAM(0), LPARAM(0)) };
+                }
+                if swallow {
+                    return LRESULT(1);
                 }
             }
             let chord = Chord::unpack(CHORD.load(Ordering::Relaxed));

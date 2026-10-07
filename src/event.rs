@@ -29,6 +29,8 @@ impl RequestId {
 pub enum Event {
     /// Hotkey or tray: start or stop dictation.
     Toggle,
+    /// Escape during a dictation: end it and keep nothing.
+    Cancel,
     Power(PowerEvent),
     Ui(ActionRequest),
     Capture {
