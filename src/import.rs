@@ -71,7 +71,7 @@ pub fn history(store: &mut Store, dir: &Path) -> Result<Report, String> {
                     report.existing += 1;
                 }
             }
-            report.words = st.add_words(&words)?;
+            report.words = st.add_words(&words, i64::try_from(now).unwrap_or(0))?;
             st.set_meta("openwhispr_import_ms", &now.to_string())?;
             Ok(report)
         })

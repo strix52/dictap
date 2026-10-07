@@ -2,7 +2,9 @@
 //! the UI opens its own read-only one.
 
 use crate::event::SessionId;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use std::path::Path;
 
 pub const OK: &str = "ok";
@@ -31,6 +33,59 @@ CREATE INDEX transcriptions_created ON transcriptions(created_ms DESC);
 CREATE TABLE dictionary (word TEXT PRIMARY KEY COLLATE NOCASE);
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
 ";
+
+/// Adds where a dictionary word came from and when, and the revision counter.
+/// Rows that predate it are `manual` with no time.
+const MIGRATE_V2: &str = "
+ALTER TABLE dictionary ADD COLUMN source TEXT NOT NULL DEFAULT 'manual';
+ALTER TABLE dictionary ADD COLUMN added_ms INTEGER;
+INSERT OR IGNORE INTO meta (key, value) VALUES ('dict_rev', '0');
+PRAGMA user_version = 2;
+";
+
+/// Longest dictionary word, in characters.
+pub const MAX_WORD_CHARS: usize = 100;
+
+/// A word as it will be stored: trimmed, 1 to `MAX_WORD_CHARS` characters, no control
+/// characters. `None` if it can't be stored.
+pub fn clean_word(w: &str) -> Option<&str> {
+    let w = w.trim();
+    let n = w.chars().count();
+    ((1..=MAX_WORD_CHARS).contains(&n) && !w.chars().any(char::is_control)).then_some(w)
+}
+
+/// One dictionary word with its metadata, in active order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DictEntry {
+    pub word: String,
+    pub source: String,
+    pub added_ms: Option<i64>,
+    /// Whether the word is within the vocabulary budget and so goes to Gemini.
+    pub active: bool,
+}
+
+/// What a dictionary write actually changed.
+#[derive(Debug, Default, PartialEq)]
+pub struct DictChange {
+    pub added: Vec<String>,
+    /// Removed words as they were stored.
+    pub removed: Vec<String>,
+}
+
+#[derive(Debug)]
+pub enum DictError {
+    /// The dictionary changed since the revision the caller expected.
+    Conflict {
+        current: i64,
+    },
+    Db(rusqlite::Error),
+}
+
+impl From<rusqlite::Error> for DictError {
+    fn from(e: rusqlite::Error) -> Self {
+        DictError::Db(e)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
@@ -91,15 +146,19 @@ pub struct Store {
 impl Store {
     /// Opens (creating and migrating if needed) the write connection.
     pub fn open(path: &Path) -> rusqlite::Result<Store> {
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(2))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if version == 0 {
-            conn.execute_batch(&format!(
-                "BEGIN; {SCHEMA_V1} PRAGMA user_version = 1; COMMIT;"
-            ))?;
+        // Checked inside the lock: the app and the CLI may both open a fresh database.
+        let tx = Transaction::new(&mut conn, TransactionBehavior::Immediate)?;
+        let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version < 2 {
+            if version == 0 {
+                tx.execute_batch(SCHEMA_V1)?;
+            }
+            tx.execute_batch(MIGRATE_V2)?;
         }
+        tx.commit()?;
         Ok(Store { conn })
     }
 
@@ -437,6 +496,7 @@ impl Store {
         .collect()
     }
 
+    /// Every word, alphabetical. The Dictionary page shows this order.
     pub fn dictionary(&self) -> rusqlite::Result<Vec<String>> {
         let mut stmt = self
             .conn
@@ -444,21 +504,132 @@ impl Store {
         stmt.query_map([], |r| r.get(0))?.collect()
     }
 
-    pub fn set_dictionary(&mut self, words: &[String]) -> rusqlite::Result<()> {
-        let tx = self.conn.transaction()?;
-        tx.execute("DELETE FROM dictionary", [])?;
-        for w in words.iter().map(|w| w.trim()).filter(|w| !w.is_empty()) {
-            tx.execute("INSERT OR IGNORE INTO dictionary (word) VALUES (?1)", [w])?;
-        }
-        tx.commit()
+    /// The dictionary revision: bumped by every write that changes a word.
+    pub fn dict_rev(&self) -> rusqlite::Result<i64> {
+        Ok(self
+            .meta("dict_rev")?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0))
     }
 
-    pub fn add_words(&self, words: &[String]) -> rusqlite::Result<usize> {
+    /// The words sent to Gemini: manual and imported words first, then learned ones, newest
+    /// first within each group, at most `limit`.
+    pub fn active_vocabulary(&self, limit: usize) -> rusqlite::Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT word FROM dictionary ORDER BY (source = 'learned'), rowid DESC LIMIT ?1",
+        )?;
+        stmt.query_map([limit as i64], |r| r.get(0))?.collect()
+    }
+
+    /// The revision and every word in active order, read as one snapshot.
+    pub fn dictionary_entries(&self, limit: usize) -> rusqlite::Result<(i64, Vec<DictEntry>)> {
+        let tx = self.conn.unchecked_transaction()?;
+        let rev = self.dict_rev()?;
+        let mut stmt = tx.prepare(
+            "SELECT word, source, added_ms FROM dictionary
+             ORDER BY (source = 'learned'), rowid DESC",
+        )?;
+        let mut entries = stmt
+            .query_map([], |r| {
+                Ok(DictEntry {
+                    word: r.get(0)?,
+                    source: r.get(1)?,
+                    added_ms: r.get(2)?,
+                    active: false,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        tx.commit()?;
+        for e in entries.iter_mut().take(limit) {
+            e.active = true;
+        }
+        Ok((rev, entries))
+    }
+
+    /// Applies one batch of adds and removes. New words are `manual`; a word that exists is
+    /// left alone (no reordering). Case-insensitive, like the table.
+    pub fn edit_dictionary(
+        &self,
+        added: &[String],
+        removed: &[String],
+        now_ms: i64,
+    ) -> rusqlite::Result<DictChange> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let mut change = DictChange::default();
+        for w in removed.iter().filter_map(|w| clean_word(w)) {
+            let stored: Option<String> = tx
+                .query_row("SELECT word FROM dictionary WHERE word = ?1", [w], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if let Some(stored) = stored {
+                tx.execute("DELETE FROM dictionary WHERE word = ?1", [w])?;
+                change.removed.push(stored);
+            }
+        }
+        for w in added.iter().filter_map(|w| clean_word(w)) {
+            if insert_word(&tx, w, "manual", now_ms)? {
+                change.added.push(w.to_string());
+            }
+        }
+        if !change.added.is_empty() || !change.removed.is_empty() {
+            bump_rev(&tx)?;
+        }
+        tx.commit()?;
+        Ok(change)
+    }
+
+    /// Makes the dictionary exactly `words`. Words already present keep their source, time
+    /// and position; new ones are `manual`. With `expect_rev`, fails if the list has changed.
+    pub fn replace_dictionary(
+        &self,
+        words: &[String],
+        expect_rev: Option<i64>,
+        now_ms: i64,
+    ) -> Result<DictChange, DictError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        if let Some(want) = expect_rev {
+            let current = self.dict_rev()?;
+            if current != want {
+                return Err(DictError::Conflict { current });
+            }
+        }
+        let wanted: Vec<&str> = words.iter().filter_map(|w| clean_word(w)).collect();
+        let existing: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT word FROM dictionary ORDER BY rowid")?;
+            stmt.query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let mut change = DictChange::default();
+        for w in existing {
+            if !wanted.iter().any(|k| k.to_lowercase() == w.to_lowercase()) {
+                tx.execute("DELETE FROM dictionary WHERE word = ?1", [&w])?;
+                change.removed.push(w);
+            }
+        }
+        for w in wanted {
+            if insert_word(&tx, w, "manual", now_ms)? {
+                change.added.push(w.to_string());
+            }
+        }
+        if !change.added.is_empty() || !change.removed.is_empty() {
+            bump_rev(&tx)?;
+        }
+        tx.commit()?;
+        Ok(change)
+    }
+
+    /// Importer path: adds words as `import`. Runs inside the caller's transaction.
+    pub fn add_words(&self, words: &[String], now_ms: i64) -> rusqlite::Result<usize> {
         let mut added = 0;
-        for w in words.iter().map(|w| w.trim()).filter(|w| !w.is_empty()) {
-            added += self
-                .conn
-                .execute("INSERT OR IGNORE INTO dictionary (word) VALUES (?1)", [w])?;
+        for w in words.iter().filter_map(|w| clean_word(w)) {
+            if insert_word(&self.conn, w, "import", now_ms)? {
+                added += 1;
+            }
+        }
+        if added > 0 {
+            bump_rev(&self.conn)?;
         }
         Ok(added)
     }
@@ -494,6 +665,22 @@ impl Store {
             }
         }
     }
+}
+
+fn insert_word(conn: &Connection, word: &str, source: &str, now_ms: i64) -> rusqlite::Result<bool> {
+    Ok(conn.execute(
+        "INSERT OR IGNORE INTO dictionary (word, source, added_ms) VALUES (?1, ?2, ?3)",
+        params![word, source, now_ms],
+    )? == 1)
+}
+
+fn bump_rev(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('dict_rev', '1')
+         ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1",
+        [],
+    )?;
+    Ok(())
 }
 
 fn session_i64(session: SessionId) -> rusqlite::Result<i64> {
@@ -599,11 +786,15 @@ pub mod tests {
         assert!(s.insert_imported("openwhispr", 7, &new("a", 1)).unwrap());
         assert!(!s.insert_imported("openwhispr", 7, &new("a", 1)).unwrap());
         assert_eq!(
-            s.add_words(&["Orca".into(), "orca".into(), " ".into(), "Gemini".into()])
-                .unwrap(),
+            s.add_words(
+                &["Orca".into(), "orca".into(), " ".into(), "Gemini".into()],
+                9
+            )
+            .unwrap(),
             2
         );
-        s.set_dictionary(&["B".into(), "a".into()]).unwrap();
+        s.replace_dictionary(&["B".into(), "a".into()], None, 9)
+            .unwrap();
         assert_eq!(s.dictionary().unwrap(), ["a", "B"]);
         s.set_meta("k", "v").unwrap();
         assert_eq!(s.meta("k").unwrap().as_deref(), Some("v"));
@@ -613,6 +804,147 @@ pub mod tests {
         });
         assert!(r.is_err());
         assert_eq!(s.search("rolled", 10).unwrap().len(), 0);
+    }
+
+    fn words(w: &[&str]) -> Vec<String> {
+        w.iter().map(|w| w.to_string()).collect()
+    }
+
+    #[test]
+    fn v1_database_migrates_keeping_words_and_order() {
+        let dir = std::env::temp_dir().join(format!("dictap-mig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("v1.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(&format!("{SCHEMA_V1} PRAGMA user_version = 1;"))
+                .unwrap();
+            for w in ["zebra", "Apple", "mango"] {
+                c.execute("INSERT INTO dictionary (word) VALUES (?1)", [w])
+                    .unwrap();
+            }
+        }
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.dict_rev().unwrap(), 0);
+        let (_, e) = s.dictionary_entries(100).unwrap();
+        let got: Vec<_> = e.iter().map(|e| e.word.as_str()).collect();
+        assert_eq!(
+            got,
+            ["mango", "Apple", "zebra"],
+            "newest first, as inserted"
+        );
+        assert!(
+            e.iter()
+                .all(|e| e.source == "manual" && e.added_ms.is_none())
+        );
+        assert_eq!(s.active_vocabulary(2).unwrap(), ["mango", "Apple"]);
+        // Opening again changes nothing.
+        drop(s);
+        assert_eq!(Store::open(&path).unwrap().dictionary().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn active_vocabulary_puts_learned_words_last_and_newest_first() {
+        let (s, _) = temp_store();
+        let c = &s.conn;
+        for (w, src) in [
+            ("m1", "manual"),
+            ("l1", "learned"),
+            ("i1", "import"),
+            ("l2", "learned"),
+            ("m2", "manual"),
+        ] {
+            c.execute(
+                "INSERT INTO dictionary (word, source) VALUES (?1, ?2)",
+                [w, src],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            s.active_vocabulary(100).unwrap(),
+            ["m2", "i1", "m1", "l2", "l1"]
+        );
+        assert_eq!(s.active_vocabulary(3).unwrap(), ["m2", "i1", "m1"]);
+        let (_, e) = s.dictionary_entries(4).unwrap();
+        assert_eq!(e.iter().filter(|e| e.active).count(), 4);
+        assert!(!e[4].active);
+    }
+
+    #[test]
+    fn a_stale_page_save_keeps_a_concurrent_add() {
+        let (s, _) = temp_store();
+        s.edit_dictionary(&words(&["a", "b"]), &[], 1).unwrap();
+        // The page loaded [a, b]; the CLI then added c; the page now removes a and adds d.
+        s.edit_dictionary(&words(&["c"]), &[], 2).unwrap();
+        let ch = s
+            .edit_dictionary(&words(&["d"]), &words(&["A"]), 3)
+            .unwrap();
+        assert_eq!(ch.removed, ["a"]);
+        assert_eq!(ch.added, ["d"]);
+        assert_eq!(s.dictionary().unwrap(), ["b", "c", "d"]);
+        // Untouched words keep their time.
+        let (_, e) = s.dictionary_entries(100).unwrap();
+        assert_eq!(e.iter().find(|e| e.word == "b").unwrap().added_ms, Some(1));
+    }
+
+    #[test]
+    fn dict_rev_bumps_on_every_change_and_only_then() {
+        let (s, _) = temp_store();
+        assert_eq!(s.dict_rev().unwrap(), 0);
+        s.edit_dictionary(&words(&["a"]), &[], 1).unwrap();
+        assert_eq!(s.dict_rev().unwrap(), 1);
+        s.edit_dictionary(&words(&["A"]), &words(&["nope"]), 2)
+            .unwrap();
+        assert_eq!(s.dict_rev().unwrap(), 1, "nothing changed");
+        s.edit_dictionary(&[], &words(&["a"]), 3).unwrap();
+        assert_eq!(s.dict_rev().unwrap(), 2);
+        s.replace_dictionary(&words(&["x", "y"]), Some(2), 4)
+            .unwrap();
+        assert_eq!(s.dict_rev().unwrap(), 3);
+        s.add_words(&words(&["z"]), 5).unwrap();
+        assert_eq!(s.dict_rev().unwrap(), 4);
+        let (_, e) = s.dictionary_entries(100).unwrap();
+        assert_eq!(e.iter().find(|e| e.word == "z").unwrap().source, "import");
+    }
+
+    #[test]
+    fn replace_checks_the_revision_and_keeps_retained_words() {
+        let (s, _) = temp_store();
+        s.edit_dictionary(&words(&["keep", "drop"]), &[], 7)
+            .unwrap();
+        let err = s
+            .replace_dictionary(&words(&["x"]), Some(0), 8)
+            .unwrap_err();
+        assert!(matches!(err, DictError::Conflict { current: 1 }));
+        assert_eq!(s.dictionary().unwrap(), ["drop", "keep"]);
+        let ch = s
+            .replace_dictionary(&words(&["KEEP", "new"]), Some(1), 9)
+            .unwrap();
+        assert_eq!(ch.removed, ["drop"]);
+        assert_eq!(ch.added, ["new"]);
+        let (_, e) = s.dictionary_entries(100).unwrap();
+        let keep = e.iter().find(|e| e.word == "keep").unwrap();
+        assert_eq!(
+            keep.added_ms,
+            Some(7),
+            "kept word keeps its casing and time"
+        );
+    }
+
+    #[test]
+    fn unusable_words_are_skipped() {
+        assert_eq!(clean_word("  Ayush "), Some("Ayush"));
+        assert_eq!(clean_word(""), None);
+        assert_eq!(
+            clean_word(
+                "a
+b"
+            ),
+            None
+        );
+        assert_eq!(clean_word(&"x".repeat(100)).map(str::len), Some(100));
+        assert_eq!(clean_word(&"x".repeat(101)), None);
     }
 
     #[test]

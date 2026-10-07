@@ -14,7 +14,7 @@ use crate::event::{
     Action, ActionFailure, ActionRequest, ActionResult, ActionSuccess, CaptureEvent, Event, JobId,
     PowerEvent, RequestId, SessionId,
 };
-use crate::gemini::protocol::{BATCH_MODEL, LIVE_MODEL};
+use crate::gemini::protocol::{BATCH_MODEL, LIVE_MODEL, MAX_VOCAB};
 use crate::gemini::{GeminiError, batch, live};
 use crate::hotkey::Chord;
 use crate::hud::{HudCommand, HudOwner, OwnedPresentation};
@@ -769,7 +769,7 @@ impl<R: Runtime> Core<R> {
             spool: spool.clone(),
             key,
             language: self.settings.language().map(str::to_string),
-            words: self.store.dictionary().unwrap_or_default(),
+            words: self.store.active_vocabulary(MAX_VOCAB).unwrap_or_default(),
             cancel: Arc::new(AtomicBool::new(false)),
             delivery: self.gate.permit(),
         };
@@ -1554,13 +1554,18 @@ impl<R: Runtime> Core<R> {
             Action::Delete(row) => self.delete(row).map(|()| ActionSuccess::Done),
             Action::ClearBefore(cutoff) => self.clear_before(cutoff).map(|()| ActionSuccess::Done),
             Action::SaveSettings(s) => self.save_settings(s).map(|()| ActionSuccess::SettingsSaved),
-            Action::SetDictionary(words) => match self.store.set_dictionary(&words) {
-                Ok(()) => Ok(ActionSuccess::DictionarySaved),
-                Err(e) => {
-                    log::error!("dictionary: {e}");
-                    Err(fail("Couldn't save the dictionary"))
+            Action::EditDictionary { added, removed } => {
+                match self
+                    .store
+                    .edit_dictionary(&added, &removed, self.now.unix_ms)
+                {
+                    Ok(_) => Ok(ActionSuccess::DictionarySaved),
+                    Err(e) => {
+                        log::error!("dictionary: {e}");
+                        Err(fail("Couldn't save the dictionary"))
+                    }
                 }
-            },
+            }
             Action::SetApiKey(k) => self.set_key(&k),
             Action::TestKey => match self.start_key_test(Some(id)) {
                 Ok(()) => {
@@ -1618,7 +1623,7 @@ impl<R: Runtime> Core<R> {
         let work = batch::Job {
             key,
             language: self.settings.language().map(str::to_string),
-            words: self.store.dictionary().unwrap_or_default(),
+            words: self.store.active_vocabulary(MAX_VOCAB).unwrap_or_default(),
             wav: audio,
             cancel,
         };
@@ -2363,7 +2368,10 @@ mod tests {
         });
         h.ev(Event::Cancel);
         assert!(matches!(h.core.state, State::Idle));
-        assert!(h.fx().captures[0].1.load(Ordering::Acquire), "capture stopped");
+        assert!(
+            h.fx().captures[0].1.load(Ordering::Acquire),
+            "capture stopped"
+        );
         assert_eq!(h.fx().last_text().as_deref(), Some("Cancelled"));
         // The workers report afterwards; none of it lands anywhere.
         h.captured(id, AudioState::Finalized);
@@ -3021,7 +3029,10 @@ mod tests {
         let mut h = H::new();
         let req = request(
             &mut h,
-            Action::SetDictionary(vec!["Zed".into(), " ".into()]),
+            Action::EditDictionary {
+                added: vec!["Zed".into(), " ".into()],
+                removed: vec![],
+            },
         );
         assert_eq!(reply_for(&h, req), vec![Ok(ActionSuccess::DictionarySaved)]);
         assert_eq!(h.core.store.dictionary().unwrap(), vec!["Zed".to_string()]);

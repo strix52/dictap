@@ -99,7 +99,11 @@ pub enum Action {
     /// Delete every dictation created before this time (unix ms).
     ClearBefore(i64),
     SaveSettings(crate::settings::Settings),
-    SetDictionary(Vec<String>),
+    /// Words the Dictionary page added and removed, against the list it loaded.
+    EditDictionary {
+        added: Vec<String>,
+        removed: Vec<String>,
+    },
     SetApiKey(String),
     TestKey,
     ImportOpenWhispr,

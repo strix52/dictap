@@ -9,6 +9,8 @@ use std::fmt;
 
 pub const LIVE_MODEL: &str = "gemini-3.5-transcribe-live";
 pub const BATCH_MODEL: &str = "gemini-3.5-transcribe";
+/// The vocabulary budget: how many dictionary words dictap sends per dictation. This is
+/// dictap's choice; Gemini Live accepts up to 1,000 and recommends about 100.
 pub const MAX_VOCAB: usize = 100;
 
 /// Aggregate cap on Live transcript text, far above a normal ten-minute dictation.

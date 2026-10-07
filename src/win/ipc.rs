@@ -25,6 +25,8 @@ pub const WM_APP_TOGGLE: u32 = WM_APP + 1;
 pub const WM_APP_SHOW: u32 = WM_APP + 2;
 /// From the keyboard hook: Escape during a dictation. (+3 and +4 are the tray's.)
 pub const WM_APP_CANCEL: u32 = WM_APP + 5;
+/// From the CLI: the dictionary changed on disk. (+10 is the app window's.)
+pub const WM_APP_DICTIONARY_CHANGED: u32 = WM_APP + 6;
 
 const CLASS: windows::core::PCWSTR = w!("dictap.ipc");
 
@@ -59,6 +61,17 @@ pub fn post_wparam(msg: u32, wparam: usize) -> bool {
 /// Ends the hook thread (from any thread).
 pub fn quit() {
     post(WM_CLOSE);
+}
+
+/// Tells a running dictap that the dictionary changed on disk. Best effort.
+pub fn notify_dictionary_changed() {
+    // SAFETY: plain lookup by class name, then a private message to that window.
+    if let Ok(hwnd) = unsafe { FindWindowW(CLASS, None) }
+        && !hwnd.is_invalid()
+    {
+        let _ =
+            unsafe { PostMessageW(Some(hwnd), WM_APP_DICTIONARY_CHANGED, WPARAM(0), LPARAM(0)) };
+    }
 }
 
 /// If another dictap is running, asks it to show `page` and returns true.
@@ -151,6 +164,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     match msg {
         WM_APP_TOGGLE => send(Event::Toggle),
         WM_APP_CANCEL => send(Event::Cancel),
+        WM_APP_DICTIONARY_CHANGED => super::app::dictionary_changed(),
         WM_APP_SHOW => super::app::show(super::app::Page::from_index(wparam.0)),
         WM_POWERBROADCAST => match wparam.0 as u32 {
             PBT_APMSUSPEND => send(Event::Power(PowerEvent::Suspend)),

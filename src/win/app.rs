@@ -20,6 +20,7 @@ use super::ui;
 use crate::event::{
     Action, ActionFailure, ActionRequest, ActionResult, ActionSuccess, Event, RequestId,
 };
+use crate::gemini::protocol::MAX_VOCAB;
 use crate::hotkey::Chord;
 use crate::settings::Settings;
 use crate::store::{self, Row, Store};
@@ -804,6 +805,7 @@ fn apply_result(r: ActionResult) {
         return;
     };
     let unchanged = with(|a| request_draft(a, kind.kind) == kind.draft).unwrap_or(false);
+    let failed = r.result.is_err();
     if let Err(ActionFailure(why)) = &r.result {
         with(|a| a.action_note = Some(why.clone()));
         start_timer(NOTE_TIMER, 5000);
@@ -822,6 +824,7 @@ fn apply_result(r: ActionResult) {
         }
         (Pending::Settings, Err(_)) if unchanged => revert(Pending::Settings),
         (Pending::Dictionary, Err(_)) if unchanged => revert(Pending::Dictionary),
+        (Pending::Dictionary, Ok(_)) if unchanged => reload_dictionary(),
         (Pending::Autostart, Err(_)) => revert(Pending::Autostart),
         (Pending::Key, Ok(ActionSuccess::KeySaved { test_started: true })) => {
             if unchanged && let Some(edit) = with(|a| a.edits.key) {
@@ -857,12 +860,62 @@ fn apply_result(r: ActionResult) {
                 }
             }
             Pending::Dictionary => {
-                with(|a| a.words.clear());
+                if failed && let Some(stored) = stored_words() {
+                    with(|a| a.words = stored);
+                }
                 commit(ID_WORDS);
             }
             _ => {}
         }
     }
+}
+
+/// The dictionary as stored, alphabetical.
+fn stored_words() -> Option<Vec<String>> {
+    with(|a| a.store.as_ref().and_then(|s| s.dictionary().ok())).flatten()
+}
+
+/// Shows the stored dictionary in the edit box and makes it the loaded list.
+fn reload_dictionary() {
+    let Some(words) = stored_words() else { return };
+    let Some(edit) = with(|a| {
+        a.words = words.clone();
+        a.edits.words
+    }) else {
+        return;
+    };
+    ui::set_text(edit, &words.join("\r\n"));
+}
+
+/// From the ipc thread: the dictionary was changed elsewhere (the CLI). Refreshes the page
+/// unless it holds unsaved edits or a save in flight, which merge on their own.
+pub fn dictionary_changed() {
+    let idle = with(|a| {
+        let (_, added, removed) = dictionary_edit(&a.words, &ui::get_text(a.edits.words));
+        added.is_empty()
+            && removed.is_empty()
+            && !a.pending.values().any(|p| p.kind == Pending::Dictionary)
+    });
+    if idle == Some(true) {
+        reload_dictionary();
+        refresh();
+    }
+}
+
+/// Compares the edit box with the loaded list. Returns the list the text now describes and
+/// the words added and removed, case-insensitive like the table. Lines that can't be stored
+/// (too long, control characters) are ignored.
+fn dictionary_edit(loaded: &[String], text: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut now: Vec<String> = Vec::new();
+    for w in text.lines().filter_map(crate::store::clean_word) {
+        if !now.iter().any(|k| k.to_lowercase() == w.to_lowercase()) {
+            now.push(w.to_string());
+        }
+    }
+    let has = |list: &[String], w: &str| list.iter().any(|k| k.to_lowercase() == w.to_lowercase());
+    let added = now.iter().filter(|w| !has(loaded, w)).cloned().collect();
+    let removed = loaded.iter().filter(|w| !has(&now, w)).cloned().collect();
+    (now, added, removed)
 }
 
 /// Puts a field back to what is actually stored, after a refused or failed change.
@@ -883,20 +936,7 @@ fn revert(kind: Pending) {
             ui::set_text(edits.hotkey, &s.hotkey);
             ui::set_text(edits.language, &s.language);
         }
-        Pending::Dictionary => {
-            let Some((words, edit)) = with(|a| {
-                let words = a
-                    .store
-                    .as_ref()
-                    .and_then(|s| s.dictionary().ok())
-                    .unwrap_or_else(|| a.words.clone());
-                a.words = words.clone();
-                (words, a.edits.words)
-            }) else {
-                return;
-            };
-            ui::set_text(edit, &words.join("\r\n"));
-        }
+        Pending::Dictionary => reload_dictionary(),
         Pending::Autostart => {
             with(|a| a.autostart = crate::autostart::enabled());
         }
@@ -1634,18 +1674,22 @@ fn commit(id: usize) {
             save_settings(|s| s.language = lang);
         }
         ID_WORDS => {
-            let words: Vec<String> = ui::get_text(edits.words)
-                .lines()
-                .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty())
-                .collect();
-            let changed = with(|a| {
-                let c = a.words != words;
-                a.words = words.clone();
-                c
-            });
-            if changed == Some(true) && !request(Action::SetDictionary(words), Pending::Dictionary)
-            {
+            let text = ui::get_text(edits.words);
+            let Some(loaded) = with(|a| a.words.clone()) else {
+                return;
+            };
+            let (words, added, removed) = dictionary_edit(&loaded, &text);
+            if added.is_empty() && removed.is_empty() {
+                return;
+            }
+            // The loaded list moves on only once the edit is on its way, so an edit that has
+            // to wait is still measured against what was last sent.
+            if request(
+                Action::EditDictionary { added, removed },
+                Pending::Dictionary,
+            ) {
+                with(|a| a.words = words);
+            } else {
                 with(|a| a.action_note = Some("Save pending — newer edits will follow".into()));
             }
         }
@@ -2527,14 +2571,18 @@ impl App {
 
     fn dictionary(&mut self, p: &mut Painter, w: f32, h: f32) {
         let n = self.words.len();
-        let sub = format!(
-            "Names and words Gemini should spell your way, one per line · {} saved",
-            if n == 1 {
-                "1 word".into()
-            } else {
-                format!("{} words", thousands(n as i64))
-            }
-        );
+        let count = if n == 1 {
+            "1 word".into()
+        } else {
+            format!("{} words", thousands(n as i64))
+        };
+        let budget = if n > MAX_VOCAB {
+            format!(" · {MAX_VOCAB} sent to Gemini, newest first")
+        } else {
+            String::new()
+        };
+        let sub =
+            format!("Names and words Gemini should spell your way, one per line · {count}{budget}");
         self.header(p, "Dictionary", &sub);
         let card = r(
             SIDE + PAD,
