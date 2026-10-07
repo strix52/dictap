@@ -10,6 +10,8 @@ pub enum GeminiError {
     KeyInvalid,
     RateLimited,
     Offline,
+    /// Gemini refused a well-formed request (a model-side change); the audio is not at fault.
+    Rejected,
     /// Scrubbed, at most ~200 chars.
     Other(String),
 }
@@ -19,6 +21,7 @@ impl GeminiError {
     pub fn from_http(status: u16, body: &str, key: &str) -> GeminiError {
         match status {
             400 if body.contains("API_KEY_INVALID") => GeminiError::KeyInvalid,
+            400 if body.contains("Thinking is not enabled") => GeminiError::Rejected,
             401 | 403 => GeminiError::KeyInvalid,
             429 => GeminiError::RateLimited,
             _ => GeminiError::Other(format!("HTTP {status}: {}", scrub(body, key))),
@@ -50,6 +53,9 @@ impl fmt::Display for GeminiError {
                 f.write_str("Gemini rate limit reached. Try again shortly.")
             }
             GeminiError::Offline => f.write_str("Can't reach Gemini. Check your connection."),
+            GeminiError::Rejected => {
+                f.write_str("Gemini rejected the request. The recording is fine; try again later.")
+            }
             GeminiError::Other(s) => write!(f, "Gemini error: {s}"),
         }
     }
@@ -95,6 +101,15 @@ mod tests {
             GeminiError::from_http(429, "", "k"),
             GeminiError::RateLimited
         );
+        assert_eq!(
+            GeminiError::from_http(
+                400,
+                r#"{"error":{"message":"Thinking is not enabled for this model"}}"#,
+                "k"
+            ),
+            GeminiError::Rejected
+        );
+        assert!(GeminiError::Rejected.is_retryable());
         assert_eq!(
             GeminiError::from_http(500, "boom", "k"),
             GeminiError::Other("HTTP 500: boom".into())

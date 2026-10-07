@@ -84,7 +84,7 @@ impl BatchProtocolError {
 /// Reads a completed Interactions response:
 /// `{"status":"completed","steps":[{"type":"model_output","content":[{"type":"text","text":".."}]}]}`.
 /// Only text content of `model_output` steps counts; other steps and content types are
-/// ignored. A completed response with no text is `Empty`. Anything that does not have that
+/// ignored. A completed response with no text, or with no `steps` at all, is `Empty`. Anything that does not have that
 /// envelope (`{}`, a missing status, wrong field types) is an error, never silence.
 pub fn parse_batch(v: &Value) -> Result<BatchText, BatchProtocolError> {
     use BatchProtocolError::{Shape, Status};
@@ -96,11 +96,20 @@ pub fn parse_batch(v: &Value) -> Result<BatchText, BatchProtocolError> {
     if status != "completed" {
         return Err(Status(status.to_string()));
     }
-    let steps = v
-        .get("steps")
-        .ok_or(Shape("missing steps"))?
-        .as_array()
-        .ok_or(Shape("steps is not an array"))?;
+    // A completed interaction with nothing to say can omit `steps`: that is silence.
+    let empty = Vec::new();
+    let steps = match v.get("steps") {
+        // Unless the response carries output under another name: that is a changed shape.
+        None | Some(Value::Null)
+            if ["output_text", "outputs", "output"]
+                .iter()
+                .all(|k| v.get(k).is_none()) =>
+        {
+            &empty
+        }
+        None | Some(Value::Null) => return Err(Shape("missing steps")),
+        Some(s) => s.as_array().ok_or(Shape("steps is not an array"))?,
+    };
     let mut text = String::new();
     for step in steps {
         let step = step.as_object().ok_or(Shape("step is not an object"))?;
@@ -436,6 +445,15 @@ mod tests {
         assert_eq!(
             parse_batch(&json!({"status": "completed", "output_text": "hi"})),
             Err(Shape("missing steps"))
+        );
+        assert_eq!(
+            parse_batch(&json!({"status": "completed"})),
+            Ok(BatchText::Empty),
+            "a completed interaction with no steps is silence"
+        );
+        assert_eq!(
+            parse_batch(&json!({"status": "completed", "steps": null})),
+            Ok(BatchText::Empty)
         );
         assert_eq!(
             parse_batch(&json!({"status": 3, "steps": []})),
