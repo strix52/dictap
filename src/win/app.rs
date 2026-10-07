@@ -2853,7 +2853,7 @@ impl App {
             4,
             "Suggest words from corrections",
             (
-                "Reads the text box dictap pasted into and suggests words you fix. Adds nothing itself",
+                "Reads the text box you just dictated into, for 20 s, to suggest words you correct. Adds nothing itself",
                 INK3,
             ),
         );
