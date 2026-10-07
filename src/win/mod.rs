@@ -12,6 +12,7 @@ pub mod tray;
 pub mod ui;
 #[cfg(debug_assertions)]
 pub mod uia_probe;
+pub mod uia_watch;
 pub mod window;
 
 /// What a `GetMessageW` return value means. The API returns -1 on error, 0 for WM_QUIT and

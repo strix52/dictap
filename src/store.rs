@@ -695,8 +695,6 @@ impl Store {
     /// Records that `word` looks worth adding. Ignored if it is already in the dictionary or
     /// was rejected; otherwise a new suggestion, or one more sighting of a pending one.
     /// Returns whether the word is now pending.
-    // The watcher will call this; until then only tests do.
-    #[allow(dead_code)]
     pub fn suggest(&self, word: &str, heard: Option<&str>, now_ms: i64) -> rusqlite::Result<bool> {
         let Some(word) = clean_word(word) else {
             return Ok(false);

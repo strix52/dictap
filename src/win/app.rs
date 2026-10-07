@@ -283,6 +283,7 @@ enum Hit {
     ClearYes,
     ClearNo,
     Sounds,
+    Learn,
     Autostart,
     Keep(u32),
     SaveKey,
@@ -1802,6 +1803,7 @@ fn click(hit: Hit) {
             refresh();
         }
         Hit::Sounds => save_settings(|s| s.sounds = !s.sounds),
+        Hit::Learn => save_settings(|s| s.learn_corrections = !s.learn_corrections),
         Hit::Keep(d) => save_settings(|s| s.keep_days = d),
         Hit::Autostart => {
             if let Some(on) = with(|a| {
@@ -2786,6 +2788,7 @@ impl App {
         };
         let keep = self.settings.keep_days;
         let (sounds, autostart) = (self.settings.sounds, self.autostart);
+        let learn = self.settings.learn_corrections;
 
         // Dictation
         let add_word_desc = match self.add_word_error {
@@ -2795,7 +2798,7 @@ impl App {
                 INK3,
             ),
         };
-        let card = self.section(p, x, &mut y, cw, "Dictation", 4);
+        let card = self.section(p, x, &mut y, cw, "Dictation", 5);
         self.row_text(p, card, 0, "Shortcut", hotkey_desc);
         self.field(
             p,
@@ -2844,6 +2847,17 @@ impl App {
             ("A soft chime when dictation starts and stops", INK3),
         );
         self.toggle(p, card, 3, sounds, Hit::Sounds);
+        self.row_text(
+            p,
+            card,
+            4,
+            "Suggest words from corrections",
+            (
+                "Reads the text box dictap pasted into and suggests words you fix. Adds nothing itself",
+                INK3,
+            ),
+        );
+        self.toggle(p, card, 4, learn, Hit::Learn);
 
         // History
         let card = self.section(p, x, &mut y, cw, "History", 1);

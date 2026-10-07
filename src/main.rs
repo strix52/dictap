@@ -12,6 +12,7 @@ mod hud;
 mod import;
 mod install;
 mod key;
+mod learn;
 mod logger;
 mod outcome;
 mod paste;

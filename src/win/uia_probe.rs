@@ -64,6 +64,7 @@ pub fn run(args: &[String]) {
             }
         }
         "lifecycle" => lifecycle(&uia),
+        "watch" => watch(args),
         other => println!("unknown mode {other}"),
     }
 }
@@ -755,4 +756,45 @@ fn nt_call(name: &str, h: windows::Win32::Foundation::HANDLE) -> Result<(), Stri
             s => Err(format!("{name} returned {s:#x}")),
         }
     }
+}
+
+/// `watch <fragment> <transcript>`: runs the real correction worker against a window, with the
+/// keyboard hook installed, and prints what it reports within 25 s. For hand-testing only; it
+/// prints the transcript and the pairs, so use throwaway text.
+fn watch(args: &[String]) {
+    use crate::event::{Event, SessionId};
+    use crate::win::{hook, uia_watch};
+    let (Some(frag), Some(transcript)) = (args.get(1), args.get(2)) else {
+        return println!("usage: --uia-probe watch <fragment> <transcript>");
+    };
+    let Some(h) = find_window(frag) else {
+        return println!("no visible window matches \"{frag}\"");
+    };
+    crate::logger::init(&std::env::temp_dir().join("dictap-watch-probe.log"));
+    if let Err(e) = hook::start(HWND(std::ptr::null_mut())) {
+        return println!("hook failed: {e}");
+    }
+    let (events, rx) = std::sync::mpsc::channel();
+    let tx = uia_watch::spawn(events).expect("worker");
+    let _ = tx.send(uia_watch::Cmd::Watch {
+        session: SessionId(1),
+        text: transcript.clone(),
+        hwnd: h.0 as isize,
+        pid: window_pid(h),
+    });
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(9));
+        hook::bump_keys_for_probe();
+    });
+    println!("watching for 25 s; transcript {transcript:?}");
+    match rx.recv_timeout(Duration::from_secs(25)) {
+        Ok(Event::Learned { pairs, .. }) => {
+            for p in pairs {
+                println!("pair: \"{}\" -> \"{}\"", p.heard, p.word);
+            }
+        }
+        Ok(_) => println!("unexpected event"),
+        Err(_) => println!("nothing reported"),
+    }
+    hook::stop();
 }

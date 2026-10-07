@@ -64,6 +64,20 @@ pub fn physically_down(vk: u16) -> bool {
         .is_some_and(|i| PHYSICAL.load(Ordering::Relaxed) & (1 << i) != 0)
 }
 
+/// Non-modifier key presses seen so far (injected input excluded). The correction
+/// watcher compares two readings to learn that the user typed something in between.
+static KEYS: AtomicU32 = AtomicU32::new(0);
+
+pub fn key_count() -> u32 {
+    KEYS.load(Ordering::Relaxed)
+}
+
+/// Injected keys are ignored by the hook, so the hand-test probe stands in for typing.
+#[cfg(debug_assertions)]
+pub fn bump_keys_for_probe() {
+    KEYS.fetch_add(1, Ordering::Relaxed);
+}
+
 thread_local! {
     static HOOK: Cell<Option<HHOOK>> = const { Cell::new(None) };
     static TARGET: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
@@ -222,6 +236,8 @@ unsafe extern "system" fn callback(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                 } else {
                     PHYSICAL.fetch_and(!bit, Ordering::Relaxed);
                 }
+            } else if down {
+                KEYS.fetch_add(1, Ordering::Relaxed);
             }
             if vk == VK_ESCAPE {
                 let (swallow, cancel) = escape(down);
