@@ -10,8 +10,6 @@ pub mod ipc;
 pub mod overlay;
 pub mod tray;
 pub mod ui;
-#[cfg(debug_assertions)]
-pub mod uia_probe;
 pub mod uia_watch;
 pub mod window;
 

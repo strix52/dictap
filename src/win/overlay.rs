@@ -137,35 +137,6 @@ pub fn show(text: &str, tone: Tone, hide_after: Option<Duration>) {
     });
 }
 
-/// Changes the capsule but keeps the transcript on screen (e.g. "Transcribing…").
-#[cfg(debug_assertions)]
-pub fn status(text: &str, tone: Tone, hide_after: Option<Duration>) {
-    send(Cmd::Show {
-        text: text.to_string(),
-        tone,
-        hide_after,
-        clear: false,
-    });
-}
-
-/// The live transcript so far: settled text and the interim tail.
-#[cfg(debug_assertions)]
-pub fn words(finals: &str, interim: &str) {
-    send(Cmd::Words(finals.to_string(), interim.to_string()));
-}
-
-/// Recording stops `after` from now; the capsule counts down the last seconds.
-#[cfg(debug_assertions)]
-pub fn limit(after: Duration) {
-    send(Cmd::Limit(Instant::now() + after));
-}
-
-/// The text landed: a check, then fade out.
-#[cfg(debug_assertions)]
-pub fn done() {
-    send(Cmd::Done);
-}
-
 /// Microphone RMS (0..1) of the latest audio; drives the waveform. Cheap: no message.
 pub fn level(rms: f32) {
     LEVEL.store(rms.to_bits(), Ordering::Relaxed);

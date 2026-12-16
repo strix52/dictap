@@ -72,12 +72,6 @@ pub fn key_count() -> u32 {
     KEYS.load(Ordering::Relaxed)
 }
 
-/// Injected keys are ignored by the hook, so the hand-test probe stands in for typing.
-#[cfg(debug_assertions)]
-pub fn bump_keys_for_probe() {
-    KEYS.fetch_add(1, Ordering::Relaxed);
-}
-
 thread_local! {
     static HOOK: Cell<Option<HHOOK>> = const { Cell::new(None) };
     static TARGET: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };

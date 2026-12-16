@@ -52,17 +52,6 @@ fn local_dir() -> PathBuf {
 }
 
 fn main() {
-    #[cfg(debug_assertions)]
-    if let Some(i) = std::env::args().position(|a| a == "--uia-probe") {
-        let rest: Vec<String> = std::env::args().skip(i + 1).collect();
-        win::uia_probe::run(&rest);
-        return;
-    }
-    #[cfg(debug_assertions)]
-    if std::env::args().any(|a| a == "--overlay-demo") {
-        overlay_demo();
-        return;
-    }
     {
         let args: Vec<String> = std::env::args().skip(1).collect();
         if cli::wants_cli(&args) {
@@ -153,54 +142,3 @@ fn main() {
     log::logger().flush();
 }
 
-/// Debug builds: walks the overlay through its states for eyeballing.
-#[cfg(debug_assertions)]
-fn overlay_demo() {
-    // SAFETY: process-wide setting made before any window exists.
-    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-    let pause = |ms| std::thread::sleep(Duration::from_millis(ms));
-    // A fake voice: syllable-ish bursts.
-    let speak = |ms: u64| {
-        let t0 = std::time::Instant::now();
-        while t0.elapsed().as_millis() < u128::from(ms) {
-            let t = t0.elapsed().as_secs_f32();
-            let env = ((t * 7.0).sin() * (t * 2.3).sin()).abs();
-            overlay::level(0.01 + 0.25 * env);
-            pause(20);
-        }
-    };
-    overlay::show("Starting…", Tone::Busy, None);
-    pause(900);
-    overlay::show("Listening…", Tone::Recording, None);
-    // Recording limit: the countdown pill, amber then red.
-    overlay::limit(Duration::from_secs(8));
-    speak(8200);
-    overlay::show("Listening…", Tone::Recording, None);
-    speak(1500);
-    let said = "Hey Sam, quick update on the launch. The build is green, I pushed the fix for the login bug this morning, and the release notes are drafted, so we should be good to ship on Friday once QA signs off. Let me know if you want to walk through it before then.";
-    let words: Vec<&str> = said.split(' ').collect();
-    for n in 1..=words.len() {
-        let finals = words[..n.saturating_sub(3)].join(" ");
-        let interim = words[n.saturating_sub(3)..n].join(" ");
-        overlay::words(&finals, &interim);
-        speak(if n == 12 { 1500 } else { 170 });
-    }
-    overlay::words(said, "");
-    overlay::level(0.0);
-    pause(1200);
-    overlay::status("Transcribing…", Tone::Busy, None);
-    pause(1500);
-    overlay::done();
-    pause(1600);
-    overlay::show("Listening…", Tone::Recording, None);
-    overlay::words("hello there", "");
-    pause(800);
-    overlay::status(
-        "Couldn't paste — copied to clipboard",
-        Tone::Error,
-        Some(Duration::from_secs(2)),
-    );
-    pause(2800);
-    overlay::show("Nothing heard", Tone::Info, Some(Duration::from_secs(2)));
-    pause(2800);
-}
