@@ -300,7 +300,9 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>) {
                     Some(owner) => deliver(&Native { owner }, &req),
                     None => Outcome::Failed("clipboard"),
                 };
-                log::info!("paste row {}: {:?}", req.row_id, outcome);
+                if outcome != Outcome::Attempted {
+                    log::info!("paste row {}: {:?}", req.row_id, outcome);
+                }
                 let _ = events.send(Event::Pasted(Pasted {
                     session: req.session,
                     row_id: req.row_id,
@@ -424,7 +426,7 @@ pub fn deliver<D: Desktop>(d: &D, req: &PasteRequest) -> Outcome {
     }
     let terminal = d.is_terminal(t);
     match d.send_paste(terminal) {
-        Sent::All => {}
+        Sent::All => log::info!("paste row {}: keystroke sent", req.row_id),
         Sent::Partial => return Outcome::Failed("input-partial"), // transcript stays on the clipboard
         Sent::Blocked => return Outcome::Failed("input-blocked"),
     }

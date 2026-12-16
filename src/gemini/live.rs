@@ -83,6 +83,15 @@ pub fn spawn(
         .map(|_| ())
 }
 
+#[derive(Default)]
+struct Timings {
+    connected: Option<Instant>,
+    setup: Option<Instant>,
+    end_flushed: Option<Instant>,
+    last_text: Option<Instant>,
+    closed: Option<Instant>,
+}
+
 fn work(
     session: SessionId,
     params: &Params,
@@ -113,10 +122,17 @@ fn work(
         }
         true
     };
-    let end = run(key, params, queue, &mut tr, &mut on_text);
+    let mut timings = Timings::default();
+    let end = run(key, params, queue, &mut tr, &mut on_text, &mut timings);
+    let ms = |at: Option<Instant>| {
+        at.map_or_else(
+            || "-".into(),
+            |at| at.duration_since(started).as_millis().to_string(),
+        )
+    };
     let outcome = tr.outcome(end);
     log::info!(
-        "live {}: {} ms, outcome {}",
+        "live {}: {} ms, outcome {}; ms since start: connect={} setupComplete={} end_flushed={} last_text={} close={}",
         session.0,
         started.elapsed().as_millis(),
         match &outcome {
@@ -125,7 +141,12 @@ fn work(
             TranscriptOutcome::Incomplete { text, reason, .. } =>
                 format!("incomplete ({} chars): {reason}", text.len()),
             TranscriptOutcome::Failed { reason } => format!("failed: {reason}"),
-        }
+        },
+        ms(timings.connected),
+        ms(timings.setup),
+        ms(timings.end_flushed),
+        ms(timings.last_text),
+        ms(timings.closed),
     );
     outcome
 }
@@ -406,6 +427,7 @@ fn connect(
     p: &Params,
     deadline: Instant,
     queue: &Arc<LiveQueue>,
+    timings: &mut Timings,
 ) -> Result<Ws, GeminiError> {
     let tcp = tcp_connect(deadline, queue)?;
     let io = |_| GeminiError::Offline;
@@ -438,6 +460,7 @@ fn connect(
             )));
         }
     };
+    timings.connected = Some(Instant::now());
     ws.send(Message::text(protocol::live_setup(
         p.language.as_deref(),
         &p.words,
@@ -483,12 +506,13 @@ fn run(
     queue: &Arc<LiveQueue>,
     tr: &mut Transcript,
     on_text: OnText,
+    timings: &mut Timings,
 ) -> Result<(), Failure> {
     if key.is_empty() {
         return Err(Failure::Provider(GeminiError::KeyMissing));
     }
     let deadline = Instant::now() + CONNECT_TOTAL;
-    let mut ws = connect(key, p, deadline, queue).map_err(Failure::Provider)?;
+    let mut ws = connect(key, p, deadline, queue, timings).map_err(Failure::Provider)?;
     let result = drive(
         &mut ws,
         key,
@@ -498,10 +522,12 @@ fn run(
         &p.cancel,
         deadline,
         on_text,
+        timings,
     );
     let _ = ws.close(None);
     let _ = ws.flush();
-    // `ws` (and the socket) drop here, before the caller reports the outcome.
+    drop(ws);
+    timings.closed = Some(Instant::now());
     result
 }
 
@@ -528,6 +554,7 @@ struct Stream<'a, S: Read + Write> {
     tr: &'a mut Transcript,
     clock: &'a dyn Clock,
     on_text: OnText<'a>,
+    timings: &'a mut Timings,
     setup: bool,
     dirty: bool,
     awaiting_pong: bool,
@@ -556,6 +583,7 @@ fn drive<S: Read + Write>(
     cancel: &AtomicBool,
     setup_deadline: Instant,
     on_text: OnText,
+    timings: &mut Timings,
 ) -> Result<(), Failure> {
     let now = clock.now();
     let mut st = Stream {
@@ -564,6 +592,7 @@ fn drive<S: Read + Write>(
         tr,
         clock,
         on_text,
+        timings,
         setup: false,
         dirty: false,
         awaiting_pong: false,
@@ -603,10 +632,16 @@ impl<S: Read + Write> Stream<'_, S> {
         }
         if matches!(h, Held::End) {
             self.end_accepted = true;
-            // Anything the server says from here on is about the whole stream.
-            self.tr.mark_end_flushed();
+            self.note_end_flush();
         }
         Ok(())
+    }
+
+    fn note_end_flush(&mut self) {
+        if self.end_accepted && !self.pending() && self.timings.end_flushed.is_none() {
+            self.timings.end_flushed = Some(self.clock.now());
+            self.tr.mark_end_flushed();
+        }
     }
 
     fn drain(&mut self) -> Result<(), Failure> {
@@ -622,6 +657,7 @@ impl<S: Read + Write> Stream<'_, S> {
         {
             self.send(h)?;
         }
+        self.note_end_flush();
         Ok(())
     }
 
@@ -658,7 +694,17 @@ impl<S: Read + Write> Stream<'_, S> {
             };
             let m = protocol::parse_server(&text)
                 .map_err(|e| Failure::Protocol(format!("Live message: {e}")))?;
-            self.setup |= m.setup_complete;
+            if m.setup_complete && !self.setup {
+                self.setup = true;
+                self.timings.setup = Some(self.clock.now());
+            }
+            if [m.interim.as_deref(), m.final_text.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(|text| !text.trim().is_empty())
+            {
+                self.timings.last_text = Some(self.clock.now());
+            }
             self.tr.apply(&m);
             if m.interim.is_some() || m.final_text.is_some() {
                 self.dirty = true;
@@ -1042,6 +1088,7 @@ mod tests {
                 cancel,
                 deadline,
                 &mut |_| true,
+                &mut Timings::default(),
             )
         }
         fn frames(&self) -> Vec<Sent> {
@@ -1437,7 +1484,14 @@ mod tests {
         };
         let mut tr = Transcript::default();
         let t = Instant::now();
-        let r = run(k, &params, &queue, &mut tr, &mut |_| true);
+        let r = run(
+            k,
+            &params,
+            &queue,
+            &mut tr,
+            &mut |_| true,
+            &mut Timings::default(),
+        );
         feeder.join().unwrap();
         eprintln!(
             "live: {r:?} in {} ms -> {:?}",
