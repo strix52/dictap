@@ -116,9 +116,15 @@ mod tests {
         let mut g = EpochGate::default();
         assert!(g.takes_over(Some(1)));
         g.admit(Some(1), true);
-        assert!(!g.takes_over(Some(1)), "a status change keeps the transcript");
+        assert!(
+            !g.takes_over(Some(1)),
+            "a status change keeps the transcript"
+        );
         assert!(!g.takes_over(None), "unowned callers never take over");
-        assert!(g.takes_over(Some(2)), "the next dictation clears the old words");
+        assert!(
+            g.takes_over(Some(2)),
+            "the next dictation clears the old words"
+        );
     }
 
     #[test]
