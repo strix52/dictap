@@ -5,7 +5,7 @@
 //! a copy to the (private) clipboard, or nothing at all when delivery was withdrawn. The desktop
 //! is behind `Desktop` so the decision order is testable without touching the real clipboard.
 
-use crate::event::{ActionFailure, Event, RequestId, SessionId};
+use crate::event::{Event, SessionId};
 use crate::win::clipboard::{self, ClipboardError, RestoreOutcome};
 use crate::win::input::{self, Sent};
 use crate::win::overlay::Tone;
@@ -111,11 +111,6 @@ impl PasteTarget {
 
 pub enum Job {
     Paste(PasteRequest),
-    /// Copy from history: set the clipboard (a deliberate copy, so history may keep it).
-    Copy {
-        request: RequestId,
-        text: String,
-    },
     /// Copy the selection out of the window in front, then put the clipboard back.
     Capture,
 }
@@ -279,7 +274,7 @@ impl Desktop for Native {
     }
 }
 
-/// Starts the paste thread. Results come back as `Event::Pasted` / `Event::Copied`. `Err`
+/// Starts the paste thread. Results come back as `Event::Pasted` / `Event::Selection`. `Err`
 /// means there is no worker, so nothing will answer.
 pub fn spawn(events: Sender<Event>) -> io::Result<Sender<Job>> {
     let (tx, rx) = channel();
@@ -307,23 +302,6 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>) {
                     incomplete: req.incomplete,
                     outcome,
                 }));
-            }
-            Job::Copy { request, text } => {
-                // Success is reported only after the clipboard really took the text.
-                let result = match owner {
-                    Some(owner) => clipboard::copy_text(owner, &text, false).map_err(|e| {
-                        log::warn!("copy: {e:?}");
-                        ActionFailure(
-                            match e {
-                                ClipboardError::Busy => "The clipboard is busy",
-                                _ => "Couldn't copy to the clipboard",
-                            }
-                            .into(),
-                        )
-                    }),
-                    None => Err(ActionFailure("Couldn't copy to the clipboard".into())),
-                };
-                let _ = events.send(Event::Copied { request, result });
             }
             Job::Capture => {
                 let found = match owner {

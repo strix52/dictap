@@ -1,10 +1,8 @@
-//! SQLite history, dictionary and meta. The core owns the only write connection;
-//! the UI opens its own read-only one.
+//! SQLite history, dictionary and meta. WAL mode with a busy timeout lets the core, the UI
+//! thread and the CLI each open their own connection.
 
 use crate::event::SessionId;
-use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
-};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::path::Path;
 
 pub const OK: &str = "ok";
@@ -191,16 +189,6 @@ impl Store {
         Ok(Store { conn })
     }
 
-    /// Read-only connection for the UI thread.
-    pub fn open_read(path: &Path) -> rusqlite::Result<Store> {
-        let conn = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        conn.busy_timeout(std::time::Duration::from_secs(2))?;
-        Ok(Store { conn })
-    }
-
     /// A row with no native identity (tests only; production rows go through
     /// `insert_dictation_once`).
     #[cfg(test)]
@@ -353,7 +341,9 @@ impl Store {
         text: &str,
         model: &str,
     ) -> rusqlite::Result<bool> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let n = tx.execute(
             "UPDATE transcriptions SET text = ?3, model = ?4, status = ?5, error = NULL, audio_path = NULL
              WHERE id = ?1 AND audio_path = ?2",
@@ -430,7 +420,9 @@ impl Store {
     /// recovery cannot resurrect it. Returns the audio path (the caller deletes the file,
     /// then clears the tombstone).
     pub fn delete(&mut self, id: i64) -> rusqlite::Result<Option<String>> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let path: Option<String> = tx
             .query_row(
                 "SELECT audio_path FROM transcriptions WHERE id = ?1",
@@ -459,7 +451,9 @@ impl Store {
     /// Deletes rows created before `cutoff_ms`, tombstoning their kept audio in the same
     /// transaction, and returns those paths (the caller deletes the files).
     pub fn delete_before(&mut self, cutoff_ms: i64) -> rusqlite::Result<Vec<String>> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let paths = tx
             .prepare(
                 "SELECT audio_path FROM transcriptions WHERE created_ms < ?1 AND audio_path IS NOT NULL",
@@ -767,7 +761,7 @@ pub mod tests {
         assert_eq!(s.kept_audio().unwrap(), vec![(f, "x.wav".to_string())]);
         assert_eq!(s.delete(a).unwrap(), None);
         assert!(s.get(a).unwrap().is_none());
-        let reader = Store::open_read(&dir.join("t.db")).unwrap();
+        let reader = Store::open(&dir.join("t.db")).unwrap();
         assert_eq!(reader.search("", 10).unwrap().len(), 2);
     }
 

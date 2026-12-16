@@ -37,6 +37,15 @@ pub enum Event {
     Cancel,
     Power(PowerEvent),
     Ui(ActionRequest),
+    /// The UI saved `settings.json`; reload settings and update hotkeys and pruning.
+    SettingsChanged,
+    /// The UI deleted one or more history rows; cancel any Retry on them and sweep audio.
+    HistoryDeleted,
+    /// A short HUD notice from the UI or tray, shown only while idle.
+    Notice {
+        text: String,
+        tone: crate::win::overlay::Tone,
+    },
     Capture {
         session: SessionId,
         ev: CaptureEvent,
@@ -58,11 +67,6 @@ pub enum Event {
         result: Result<BatchText, GeminiError>,
     },
     Pasted(crate::paste::Pasted),
-    /// A history Copy finished: the clipboard took the text, or didn't.
-    Copied {
-        request: RequestId,
-        result: Result<(), ActionFailure>,
-    },
     /// A key check's terminal result.
     KeyTest {
         job: JobId,
@@ -86,43 +90,26 @@ pub enum CaptureEvent {
     Finished(CaptureReport),
 }
 
-/// A request from the UI or tray. The core answers each one with an `ActionResult`.
+/// A request from the UI that needs the core to act and answer.
 pub struct ActionRequest {
     pub id: RequestId,
-    /// Which History/Settings window the request came from; replies for a closed window
-    /// are still drained but cannot touch a different one.
-    pub window_generation: u64,
     pub action: Action,
 }
 
 pub enum Action {
-    Copy(i64),
-    CopyLatest,
     Retry(i64),
-    Delete(i64),
-    /// Delete every dictation created before this time (unix ms).
-    ClearBefore(i64),
-    SaveSettings(crate::settings::Settings),
-    /// Words the Dictionary page added and removed, against the list it loaded.
-    EditDictionary {
-        added: Vec<String>,
-        removed: Vec<String>,
-    },
     SetApiKey(String),
     TestKey,
-    SetAutostart(bool),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActionResult {
     pub id: RequestId,
-    pub window_generation: u64,
     pub result: Result<ActionSuccess, ActionFailure>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ActionSuccess {
-    Copied,
     Done,
     /// The key is stored. `test_started` says whether a check is running; if not, the key
     /// is saved but unchecked.
@@ -130,8 +117,6 @@ pub enum ActionSuccess {
         test_started: bool,
     },
     KeyChecked,
-    SettingsSaved,
-    DictionarySaved,
 }
 
 /// A short, scrubbed reason. Never carries a transcript or a key.
