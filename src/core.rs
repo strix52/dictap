@@ -19,7 +19,7 @@ use crate::gemini::{GeminiError, batch, live};
 use crate::hotkey::Chord;
 use crate::hud::{HudCommand, HudOwner, OwnedPresentation};
 use crate::key::Secret;
-use crate::outcome::{BatchText, Failure, TranscriptOutcome};
+use crate::outcome::{BatchText, Failure, NonEmptyText, TranscriptOutcome};
 use crate::paste::{self, DeliveryGate, DeliveryPermission, PasteRequest, PasteTarget};
 use crate::persist::{self, AudioFs, Commit, Dirs, FinishDisposition, RealFs};
 use crate::settings::Settings;
@@ -42,6 +42,7 @@ const QUIT_WAIT: Duration = Duration::from_secs(5);
 const NOTICE: Duration = Duration::from_secs(4);
 /// How long after stopping to wait for Live's verdict before giving up (Live itself
 /// finishes within seconds; this only catches a hang).
+const LIVE_FINISH_WAIT: Duration = Duration::from_secs(8);
 const FINISH_WAIT: Duration = Duration::from_secs(45);
 /// Extra slack on top of batch's own request timeout.
 const BATCH_SLACK: Duration = Duration::from_secs(20);
@@ -713,7 +714,7 @@ impl<R: Runtime> Core<R> {
             log::warn!("core: abandoned capture never reported");
             self.retiring = None;
         }
-        match &self.state {
+        match &mut self.state {
             State::Starting { deadline, .. } if t >= *deadline => {
                 log::warn!("core: microphone didn't open in time");
                 self.cancel_start();
@@ -722,6 +723,25 @@ impl<R: Runtime> Core<R> {
             State::Recording { opened, .. } if t >= *opened + MAX_RECORDING => {
                 log::info!("core: recording limit reached");
                 self.finish_recording(FinishDisposition::Deliver, CaptureStatus::Waiting);
+            }
+            State::Finishing(f)
+                if t >= f.give_up
+                    && matches!(f.provider, ProviderStage::WaitingLive)
+                    && matches!(&f.capture, CaptureStatus::Terminal(r) if r.audio == AudioState::Finalized)
+                    && f.disposition == FinishDisposition::Deliver =>
+            {
+                let outcome = match NonEmptyText::new(&self.partial) {
+                    Some(text) => TranscriptOutcome::Complete {
+                        text,
+                        model: LIVE_MODEL,
+                    },
+                    None => TranscriptOutcome::Failed {
+                        reason: Failure::Timeout,
+                    },
+                };
+                f.provider = ProviderStage::Live(outcome);
+                f.give_up = t + BATCH_SLOT_WAIT;
+                self.advance();
             }
             State::Finishing(f) if t >= f.give_up => {
                 log::warn!("core: transcription timed out");
@@ -997,7 +1017,7 @@ impl<R: Runtime> Core<R> {
             target: self.rt.paste_target(),
             capture,
             provider: early_live.map_or(ProviderStage::WaitingLive, ProviderStage::Live),
-            give_up: self.now.mono + FINISH_WAIT,
+            give_up: self.now.mono + LIVE_FINISH_WAIT,
             cancel_armed: None,
             disposition,
             ctx,
@@ -1835,7 +1855,6 @@ impl<R: Runtime> Core<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::outcome::NonEmptyText;
     use crate::paste::Outcome;
     use crate::store::{self, NewRow};
 
@@ -2527,12 +2546,17 @@ mod tests {
     }
 
     #[test]
-    fn the_timeout_abandons_without_pasting() {
+    fn stalled_live_with_no_text_falls_back_after_stop() {
         let mut h = H::new();
         let id = h.record();
         h.ev(Event::Toggle);
         h.captured(id, AudioState::Finalized);
-        h.wait(FINISH_WAIT + Duration::from_secs(1));
+        h.wait(LIVE_FINISH_WAIT);
+        let job = h.batch_jobs()[0];
+        h.ev(Event::Batch {
+            job,
+            result: Err(GeminiError::Offline),
+        });
         let rows = h.rows();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].status, store::FAILED);
@@ -2546,7 +2570,12 @@ mod tests {
         let id = h.record();
         h.ev(Event::Toggle);
         h.captured(id, AudioState::Finalized);
-        h.wait(FINISH_WAIT + Duration::from_secs(1)); // gave up while Live was still running
+        h.wait(LIVE_FINISH_WAIT);
+        let job = h.batch_jobs()[0];
+        h.ev(Event::Batch {
+            job,
+            result: Err(GeminiError::Offline),
+        });
         assert!(h.core.late_rows.contains_key(&id));
         h.live(id, live_text("it did arrive"));
         let rows = h.rows();

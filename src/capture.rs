@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Live queue cap: 15 s of 16 kHz audio. Past this, Live is abandoned and batch uses the WAV.
 const QUEUE_CAP: usize = 15 * RATE as usize;
@@ -55,6 +55,7 @@ pub enum Pop {
 struct QueueState {
     samples: VecDeque<i16>,
     closed: bool,
+    stop: Option<(Instant, usize)>,
     overflowed: bool,
 }
 
@@ -84,7 +85,18 @@ impl LiveQueue {
         self.cv.notify_one();
     }
 
+    fn request_stop(&self) {
+        let mut state = self.lock();
+        let samples = state.samples.len();
+        state.stop.get_or_insert_with(|| (Instant::now(), samples));
+    }
+
+    pub fn stop_snapshot(&self) -> Option<(Instant, usize)> {
+        self.lock().stop
+    }
+
     pub fn close(&self) {
+        self.request_stop();
         self.lock().closed = true;
         self.cv.notify_one();
     }
@@ -166,6 +178,7 @@ pub struct Capture {
 impl Capture {
     /// Stop recording. Idempotent. The thread finalizes whatever it has and sends `Finished`.
     pub fn stop(&self) {
+        self.queue.request_stop();
         self.stop.store(true, Ordering::Release);
     }
 

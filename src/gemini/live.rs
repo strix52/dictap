@@ -35,6 +35,12 @@ const FRAMES_PER_PASS: usize = 10;
 const KEEPALIVE: Duration = Duration::from_secs(15);
 /// How long the end-of-stream message may take to leave this machine.
 const END_DRAIN_WAIT: Duration = Duration::from_secs(5);
+/// Leave three seconds for final text. Budget 20 ms per queued 100 ms audio frame:
+/// the socket sends prerecorded frames in bursts. Even a full queue adds only 3 s.
+const STOP_WAIT: Duration = Duration::from_secs(3);
+const BACKLOG_PER_FRAME: Duration = Duration::from_millis(20);
+/// Recheck the stop deadline during otherwise blocking handshake I/O.
+const CONNECT_IO_POLL: Duration = Duration::from_millis(100);
 /// Maximum time to wait after the end of stream has been flushed before giving up.
 const FINAL_MAX_WAIT: Duration = Duration::from_millis(2500);
 /// Silence window after the end of stream or after incoming text fragments before concluding.
@@ -80,7 +86,7 @@ pub fn spawn(
 fn work(
     session: SessionId,
     params: &Params,
-    queue: &LiveQueue,
+    queue: &Arc<LiveQueue>,
     events: &Sender<Event>,
 ) -> TranscriptOutcome {
     let key = params.key.as_str().unwrap_or("");
@@ -143,11 +149,20 @@ impl Clock for SystemClock {
 }
 
 /// Where the audio frames come from; the capture queue in production.
+fn stop_deadline((stopped, samples): (Instant, usize)) -> Instant {
+    stopped + STOP_WAIT + BACKLOG_PER_FRAME * samples.div_ceil(FRAME) as u32
+}
+
 trait FrameSource {
+    fn stop_snapshot(&self) -> Option<(Instant, usize)>;
     fn pop(&self, frame: usize, timeout: Duration) -> Pop;
 }
 
 impl FrameSource for LiveQueue {
+    fn stop_snapshot(&self) -> Option<(Instant, usize)> {
+        LiveQueue::stop_snapshot(self)
+    }
+
     fn pop(&self, frame: usize, timeout: Duration) -> Pop {
         LiveQueue::pop(self, frame, timeout)
     }
@@ -257,17 +272,29 @@ impl Resolver {
 /// A TCP stream whose every read and write is bounded by the connect deadline, so a slow TLS
 /// or WebSocket handshake cannot outlive the budget however many round trips it takes. Once
 /// connected the deadline is dropped and the socket goes non-blocking.
-#[derive(Debug)]
 struct Bounded {
     tcp: TcpStream,
     deadline: Option<Instant>,
+    queue: Arc<LiveQueue>,
+}
+
+impl std::fmt::Debug for Bounded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Bounded")
+            .field("deadline", &self.deadline)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Bounded {
     fn left(&self) -> io::Result<Option<Duration>> {
         match self.deadline {
             None => Ok(None),
-            Some(d) => d
+            Some(d) => self
+                .queue
+                .stop_snapshot()
+                .map(stop_deadline)
+                .map_or(d, |stop| d.min(stop))
                 .checked_duration_since(Instant::now())
                 .filter(|d| !d.is_zero())
                 .map(Some)
@@ -278,8 +305,14 @@ impl Bounded {
 
 impl Read for Bounded {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if let Some(left) = self.left()? {
-            self.tcp.set_read_timeout(Some(left))?;
+        while let Some(left) = self.left()? {
+            self.tcp.set_read_timeout(Some(left.min(CONNECT_IO_POLL)))?;
+            match self.tcp.read(buf) {
+                Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                    continue;
+                }
+                result => return result,
+            }
         }
         self.tcp.read(buf)
     }
@@ -287,8 +320,15 @@ impl Read for Bounded {
 
 impl Write for Bounded {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if let Some(left) = self.left()? {
-            self.tcp.set_write_timeout(Some(left))?;
+        while let Some(left) = self.left()? {
+            self.tcp
+                .set_write_timeout(Some(left.min(CONNECT_IO_POLL)))?;
+            match self.tcp.write(buf) {
+                Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                    continue;
+                }
+                result => return result,
+            }
         }
         self.tcp.write(buf)
     }
@@ -316,14 +356,28 @@ fn ws_config() -> WebSocketConfig {
     c
 }
 
-fn tcp_connect(deadline: Instant) -> Result<TcpStream, GeminiError> {
+fn tcp_connect(deadline: Instant, queue: &LiveQueue) -> Result<TcpStream, GeminiError> {
+    let stop_left = || {
+        queue
+            .stop_snapshot()
+            .map(|stop| stop_deadline(stop).saturating_duration_since(Instant::now()))
+    };
     let wait = remaining(deadline)
         .ok_or(GeminiError::Offline)?
-        .min(ADDRESS_MAX);
+        .min(ADDRESS_MAX)
+        .min(stop_left().unwrap_or(ADDRESS_MAX));
+    if wait.is_zero() {
+        return Err(GeminiError::Offline);
+    }
     let addrs = RESOLVER.resolve(wait)?;
     try_addresses(
         addrs,
-        || remaining(deadline),
+        || {
+            remaining(deadline).map(|left| {
+                // try_addresses subtracts its handshake reserve before starting each attempt.
+                stop_left().map_or(left, |stop| left.min(stop + HANDSHAKE_RESERVE))
+            })
+        },
         |addr, budget| TcpStream::connect_timeout(&addr, budget),
     )
 }
@@ -347,13 +401,19 @@ fn try_addresses<T>(
     Err(GeminiError::Offline)
 }
 
-fn connect(key: &str, p: &Params, deadline: Instant) -> Result<Ws, GeminiError> {
-    let tcp = tcp_connect(deadline)?;
+fn connect(
+    key: &str,
+    p: &Params,
+    deadline: Instant,
+    queue: &Arc<LiveQueue>,
+) -> Result<Ws, GeminiError> {
+    let tcp = tcp_connect(deadline, queue)?;
     let io = |_| GeminiError::Offline;
     tcp.set_nodelay(true).map_err(io)?;
     let stream = Bounded {
         tcp,
         deadline: Some(deadline),
+        queue: queue.clone(),
     };
 
     let url = format!("wss://{HOST}{PATH}?key={key}");
@@ -420,7 +480,7 @@ fn would_block(e: &tungstenite::Error) -> bool {
 fn run(
     key: &str,
     p: &Params,
-    queue: &LiveQueue,
+    queue: &Arc<LiveQueue>,
     tr: &mut Transcript,
     on_text: OnText,
 ) -> Result<(), Failure> {
@@ -428,11 +488,11 @@ fn run(
         return Err(Failure::Provider(GeminiError::KeyMissing));
     }
     let deadline = Instant::now() + CONNECT_TOTAL;
-    let mut ws = connect(key, p, deadline).map_err(Failure::Provider)?;
+    let mut ws = connect(key, p, deadline, queue).map_err(Failure::Provider)?;
     let result = drive(
         &mut ws,
         key,
-        queue,
+        queue.as_ref(),
         tr,
         &SystemClock,
         &p.cancel,
@@ -619,6 +679,16 @@ impl<S: Read + Write> Stream<'_, S> {
         loop {
             if cancel.load(Ordering::Acquire) {
                 return Err(Failure::Cancelled);
+            }
+            if src
+                .stop_snapshot()
+                .is_some_and(|stop| self.clock.now() >= stop_deadline(stop))
+            {
+                return if self.tr.is_empty() {
+                    Err(Failure::Timeout)
+                } else {
+                    Ok(())
+                };
             }
             if self.read_all()? {
                 return Ok(());
@@ -891,6 +961,7 @@ mod tests {
         /// Runs before each pop with the number of pops so far.
         hook: RefCell<Box<dyn FnMut(usize)>>,
         pops: Cell<usize>,
+        stop: Cell<Option<(Instant, usize)>>,
     }
 
     impl Frames {
@@ -900,11 +971,16 @@ mod tests {
                 script: RefCell::new(script.into()),
                 hook: RefCell::new(Box::new(|_| {})),
                 pops: Cell::new(0),
+                stop: Cell::new(None),
             }
         }
     }
 
     impl FrameSource for Frames {
+        fn stop_snapshot(&self) -> Option<(Instant, usize)> {
+            self.stop.get()
+        }
+
         fn pop(&self, _frame: usize, timeout: Duration) -> Pop {
             let n = self.pops.get();
             self.pops.set(n + 1);
@@ -1167,6 +1243,32 @@ mod tests {
         });
         assert_eq!(r.go(&src, &no_cancel()), Err(Failure::Timeout));
         assert!(r.clock.elapsed() >= WRITE_STALL);
+    }
+
+    #[test]
+    fn stop_deadline_caps_a_stalled_write_with_queued_audio() {
+        for has_text in [false, true] {
+            let mut r = rig();
+            r.serve(&[SETUP]);
+            if has_text {
+                r.serve(&[r#"{"serverContent":{"inputTranscription":{"text":"words"}}}"#]);
+            }
+            r.wire.0.borrow_mut().budget = Some(1);
+            let src = Frames::new(&r.clock, vec![audio(), audio(), Pop::Closed]);
+            src.stop.set(Some((r.clock.now(), FRAME * 5)));
+            let result = r.go(&src, &no_cancel());
+            let limit = STOP_WAIT + BACKLOG_PER_FRAME * 5;
+            assert!((limit..=limit + TICK).contains(&r.clock.elapsed()));
+            assert_eq!(src.pops.get(), 1);
+            assert_eq!(
+                result,
+                if has_text {
+                    Ok(())
+                } else {
+                    Err(Failure::Timeout)
+                }
+            );
+        }
     }
 
     #[test]
