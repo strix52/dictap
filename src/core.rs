@@ -1200,6 +1200,10 @@ impl<R: Runtime> Core<R> {
     fn step(&mut self, f: &mut Finish) -> Step {
         loop {
             let audio = match &f.capture {
+                CaptureStatus::Terminal(r) if r.silent() => {
+                    f.ctx.cancel.store(true, Ordering::Release);
+                    return Step::Commit;
+                }
                 CaptureStatus::Terminal(r) => Some(r.audio),
                 CaptureStatus::Waiting => None,
             };
@@ -1365,7 +1369,7 @@ impl<R: Runtime> Core<R> {
             decision.status,
             decision.text.len()
         );
-        if decision.text.is_empty() && self.worker_outstanding(session) {
+        if decision.text.is_empty() && !report.silent() && self.worker_outstanding(session) {
             self.late_rows.insert(session, row);
         }
         self.enforce_retention();
@@ -1965,6 +1969,8 @@ mod tests {
             dropped_chunks: 0,
             problem: None,
             audio,
+            peak: 1000,
+            device_name: None,
         }
     }
 
@@ -2088,6 +2094,43 @@ mod tests {
     }
 
     // ------------------------------------------------------------ the normal path
+
+    #[test]
+    fn silent_input_skips_live_text_and_batch_but_keeps_audio() {
+        for early_live in [false, true] {
+            let mut h = H::new();
+            let id = h.record();
+            h.ev(Event::Toggle);
+            if early_live {
+                h.live(id, live_text("stray words"));
+            }
+            h.wav(id);
+            h.ev(Event::Capture {
+                session: id,
+                ev: CaptureEvent::Finished(CaptureReport {
+                    peak: 199,
+                    device_name: Some("USB Mic".into()),
+                    ..ok_report(AudioState::Finalized)
+                }),
+            });
+            if !early_live {
+                h.live(id, live_text("late words"));
+            }
+            assert!(h.batch_jobs().is_empty());
+            assert!(h.fx().pastes().is_empty());
+            let rows = h.rows();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].status, store::FAILED);
+            assert!(rows[0].text.is_empty());
+            assert!(Path::new(rows[0].audio_path.as_deref().unwrap()).exists());
+            assert!(
+                h.fx()
+                    .last_text()
+                    .unwrap()
+                    .contains("Microphone is silent. Check USB Mic.")
+            );
+        }
+    }
 
     #[test]
     fn live_text_is_saved_pasted_and_audio_is_deleted() {
@@ -2643,6 +2686,8 @@ mod tests {
                 dropped_chunks: 0,
                 problem: Some("device unplugged".into()),
                 audio: AudioState::Finalized,
+                peak: 1000,
+                device_name: None,
             }),
         });
         assert!(matches!(h.core.state, State::Finishing(_)));

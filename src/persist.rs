@@ -66,18 +66,23 @@ pub fn decide_commit(
         FinishDisposition::Deliver => None,
         FinishDisposition::SaveOnly(r) => Some(r),
     };
-    let failed = |reason: &Failure| CommitDecision {
+    let failed = |error| CommitDecision {
         status: store::FAILED,
         text: String::new(),
         model: None,
-        error: Some(match save_only {
-            Some(r) => r.to_string(),
-            None => join(reason, note.clone()),
-        }),
+        error: Some(error),
         keep_audio: true,
         incomplete_paste: false,
         may_deliver: false,
         nothing_heard: false,
+    };
+    if capture.silent() {
+        let device = capture.device_name.as_deref().unwrap_or("your microphone");
+        return failed(format!("Microphone is silent. Check {device}."));
+    }
+    let failure_message = |reason: &Failure| match save_only {
+        Some(r) => r.to_string(),
+        None => join(reason, note.clone()),
     };
     match provider {
         TranscriptOutcome::Complete { text, model } => CommitDecision {
@@ -109,7 +114,7 @@ pub fn decide_commit(
             nothing_heard: false,
         },
         TranscriptOutcome::Incomplete { reason, .. } | TranscriptOutcome::Failed { reason } => {
-            failed(reason)
+            failed(failure_message(reason))
         }
         TranscriptOutcome::Empty { .. } => {
             if clean && save_only.is_none() {
@@ -125,7 +130,9 @@ pub fn decide_commit(
                 }
             } else {
                 // Silence we cannot vouch for (capture trouble, or the user bailed out).
-                failed(&Failure::Capture("no speech confirmed".into()))
+                failed(failure_message(&Failure::Capture(
+                    "no speech confirmed".into(),
+                )))
             }
         }
     }
@@ -674,6 +681,8 @@ mod tests {
             dropped_chunks: 0,
             problem: None,
             audio: AudioState::Finalized,
+            peak: 1000,
+            device_name: None,
         }
     }
 

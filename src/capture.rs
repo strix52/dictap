@@ -141,10 +141,16 @@ pub enum AudioState {
     Absent,
 }
 
+// About -44 dBFS. This leaves room above the observed muted input (50 counts)
+// while only classifying recordings whose entire peak stays below 200 counts.
+const SILENCE_PEAK: u16 = 200;
+
 /// What a capture thread leaves behind. Sent exactly once, as the last thing it does.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CaptureReport {
     pub duration_ms: u64,
+    pub peak: u16,
+    pub device_name: Option<String>,
     /// Microphone chunks lost because the resampler/spool thread fell behind.
     pub dropped_chunks: u32,
     /// Set when capture ended on its own (unplugged device, write error) or never started.
@@ -156,10 +162,16 @@ impl CaptureReport {
     pub fn absent(problem: Option<String>) -> CaptureReport {
         CaptureReport {
             duration_ms: 0,
+            peak: 0,
+            device_name: None,
             dropped_chunks: 0,
             problem,
             audio: AudioState::Absent,
         }
+    }
+
+    pub fn silent(&self) -> bool {
+        self.clean() && self.peak < SILENCE_PEAK
     }
 
     /// Complete audio, nothing lost.
@@ -250,6 +262,7 @@ pub fn start(id: SessionId, wav: PathBuf, events: Sender<Event>) -> io::Result<C
 /// Everything opened before capturing starts.
 struct Open {
     stream: cpal::Stream,
+    device_name: Option<String>,
     rx: Receiver<Vec<f32>>,
     dropped: Arc<AtomicU32>,
     fatal: Arc<Mutex<Option<String>>>,
@@ -270,6 +283,7 @@ fn open(stop: &AtomicBool, wav: &Path) -> Result<Open, CaptureReport> {
     if cancelled() {
         return Err(quiet());
     }
+    let device_name = device.description().ok().map(|d| d.name().to_owned());
     let config = device
         .default_input_config()
         .map_err(|e| fail(format!("Microphone config: {e}")))?;
@@ -338,6 +352,7 @@ fn open(stop: &AtomicBool, wav: &Path) -> Result<Open, CaptureReport> {
     };
     Ok(Open {
         stream,
+        device_name,
         rx,
         dropped,
         fatal,
@@ -355,6 +370,7 @@ fn run(
 ) -> CaptureReport {
     let Open {
         stream,
+        device_name,
         rx,
         dropped,
         fatal,
@@ -368,12 +384,19 @@ fn run(
 
     let mut resampler = Resampler::new(rate);
     let mut out = Vec::with_capacity(1024);
+    let mut peak = 0;
     let mut take = |chunk: &[f32], spool: &mut WavSpool| -> Result<(), String> {
         out.clear();
         resampler.process(chunk, &mut out);
         spool
             .write(&out)
             .map_err(|e| format!("Couldn't write audio: {e}"))?;
+        peak = peak.max(
+            out.iter()
+                .map(|sample| sample.unsigned_abs())
+                .max()
+                .unwrap_or(0),
+        );
         queue.push(&out);
         crate::win::overlay::level(crate::gemini::protocol::rms(&out));
         Ok(())
@@ -411,12 +434,16 @@ fn run(
     match spool.finish() {
         Ok(duration_ms) => CaptureReport {
             duration_ms,
+            peak,
+            device_name,
             dropped_chunks,
             problem,
             audio: AudioState::Finalized,
         },
         Err(e) => CaptureReport {
             duration_ms: 0,
+            peak,
+            device_name,
             dropped_chunks,
             problem: Some(problem.unwrap_or_else(|| format!("Couldn't finish audio: {e}"))),
             audio: AudioState::Recoverable,
@@ -486,6 +513,8 @@ mod tests {
             dropped_chunks: 0,
             problem: None,
             audio: AudioState::Finalized,
+            peak: 1000,
+            device_name: None,
         };
         assert!(ok.clean());
         assert!(
