@@ -12,7 +12,6 @@ pub const PROVISIONAL: &str = "provisional";
 pub const FAILED: &str = "failed";
 /// `source` of rows this app created itself; `source_id` is then the session id.
 pub const NATIVE: &str = "dictap";
-const TOMB: &str = "tomb:";
 
 const SCHEMA_V1: &str = "
 CREATE TABLE transcriptions (
@@ -261,12 +260,6 @@ impl Store {
         Ok((id, false))
     }
 
-    pub fn tombstone_audio(&self, path: &Path) -> rusqlite::Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
-        write_tomb(&tx, path)?;
-        tx.commit()
-    }
-
     pub fn native_row(&self, session: SessionId) -> rusqlite::Result<Option<Row>> {
         self.conn
             .query_row(
@@ -290,7 +283,7 @@ impl Store {
     pub fn row_for_audio(&self, path: &Path) -> rusqlite::Result<Option<Row>> {
         self.conn
             .query_row(
-                &format!("SELECT {COLS} FROM transcriptions WHERE audio_path = ?1 LIMIT 1"),
+                &format!("SELECT {COLS} FROM transcriptions WHERE audio_path = ?1 ORDER BY status = 'ok' LIMIT 1"),
                 [path_str(path)],
                 row,
             )
@@ -319,13 +312,17 @@ impl Store {
         Ok(n == 1)
     }
 
-    /// Reattaches an existing file to a row that has lost its reference.
-    pub fn link_audio_if_unset(&self, id: i64, path: &Path) -> rusqlite::Result<bool> {
-        let n = self.conn.execute(
-            "UPDATE transcriptions SET audio_path = ?2 WHERE id = ?1 AND audio_path IS NULL",
-            params![id, path_str(path)],
+    pub fn set_audio_duration(
+        &self,
+        id: i64,
+        path: &Path,
+        duration_ms: i64,
+    ) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE transcriptions SET duration_ms = ?3 WHERE id = ?1 AND audio_path = ?2",
+            params![id, path_str(path), duration_ms],
         )?;
-        Ok(n == 1)
+        Ok(())
     }
 
     pub fn set_paste(&self, id: i64, paste: &str) -> rusqlite::Result<()> {
@@ -336,27 +333,19 @@ impl Store {
         Ok(())
     }
 
-    /// A successful Retry: new text and model, audio released. Applies only while the row
-    /// still holds the audio the Retry read, and leaves a tombstone for that file so a crash
-    /// before its deletion cannot turn it back into a recovered dictation. Returns whether
-    /// the row was updated.
+    /// Save the successful Retry before removing the recording it used.
     pub fn apply_retry(
-        &mut self,
+        &self,
         id: i64,
         expected_audio: &Path,
         text: &str,
         model: &str,
     ) -> rusqlite::Result<bool> {
-        let tx = self.conn.transaction()?;
-        let n = tx.execute(
-            "UPDATE transcriptions SET text = ?3, model = ?4, status = ?5, error = NULL, audio_path = NULL
+        let n = self.conn.execute(
+            "UPDATE transcriptions SET text = ?3, model = ?4, status = ?5, error = NULL
              WHERE id = ?1 AND audio_path = ?2",
             params![id, path_str(expected_audio), text, model, OK],
         )?;
-        if n == 1 {
-            write_tomb(&tx, expected_audio)?;
-        }
-        tx.commit()?;
         Ok(n == 1)
     }
 
@@ -420,25 +409,10 @@ impl Store {
             .collect()
     }
 
-    /// Deletes a row and, in the same transaction, tombstones its kept audio so restart
-    /// recovery cannot resurrect it. Returns the audio path (the caller deletes the file,
-    /// then clears the tombstone).
-    pub fn delete(&mut self, id: i64) -> rusqlite::Result<Option<String>> {
-        let tx = self.conn.transaction()?;
-        let path: Option<String> = tx
-            .query_row(
-                "SELECT audio_path FROM transcriptions WHERE id = ?1",
-                [id],
-                |r| r.get(0),
-            )
-            .optional()?
-            .flatten();
-        if let Some(p) = &path {
-            write_tomb(&tx, Path::new(p))?;
-        }
-        tx.execute("DELETE FROM transcriptions WHERE id = ?1", [id])?;
-        tx.commit()?;
-        Ok(path)
+    pub fn delete(&self, id: i64) -> rusqlite::Result<()> {
+        self.conn
+            .execute("DELETE FROM transcriptions WHERE id = ?1", [id])?;
+        Ok(())
     }
 
     /// How many rows were created before `cutoff_ms`.
@@ -450,42 +424,35 @@ impl Store {
         )
     }
 
-    /// Deletes rows created before `cutoff_ms`, tombstoning their kept audio in the same
-    /// transaction, and returns those paths (the caller deletes the files).
-    pub fn delete_before(&mut self, cutoff_ms: i64) -> rusqlite::Result<Vec<String>> {
-        let tx = self.conn.transaction()?;
-        let paths = tx
+    pub fn audio_before(&self, cutoff_ms: i64) -> rusqlite::Result<Vec<(i64, String)>> {
+        self.conn
             .prepare(
-                "SELECT audio_path FROM transcriptions WHERE created_ms < ?1 AND audio_path IS NOT NULL",
+                "SELECT id, audio_path FROM transcriptions
+                      WHERE created_ms < ?1 AND audio_path IS NOT NULL",
             )?
-            .query_map([cutoff_ms], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<String>>>()?;
-        for p in &paths {
-            write_tomb(&tx, Path::new(p))?;
-        }
-        tx.execute(
+            .query_map([cutoff_ms], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect()
+    }
+
+    pub fn delete_before(&self, cutoff_ms: i64) -> rusqlite::Result<()> {
+        self.conn.execute(
             "DELETE FROM transcriptions WHERE created_ms < ?1",
             [cutoff_ms],
         )?;
-        tx.commit()?;
-        Ok(paths)
+        Ok(())
     }
 
-    /// Files whose rows were deleted but whose removal hasn't been confirmed: (stem, path).
-    pub fn tombstones(&self) -> rusqlite::Result<Vec<(String, String)>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT key, value FROM meta WHERE key LIKE 'tomb:%'")?;
-        stmt.query_map([], |r| {
-            let key: String = r.get(0)?;
-            Ok((key[TOMB.len()..].to_string(), r.get(1)?))
-        })?
-        .collect()
-    }
-
-    pub fn clear_tombstone(&self, stem: &str) -> rusqlite::Result<()> {
+    /// Deletions left by older builds. Only startup reads these entries.
+    pub fn legacy_audio_deletions(&self) -> rusqlite::Result<Vec<(String, String)>> {
         self.conn
-            .execute("DELETE FROM meta WHERE key = ?1", [format!("{TOMB}{stem}")])?;
+            .prepare("SELECT substr(key, 6), value FROM meta WHERE key LIKE 'tomb:%'")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect()
+    }
+
+    pub fn clear_legacy_audio_deletion(&self, stem: &str) -> rusqlite::Result<()> {
+        self.conn
+            .execute("DELETE FROM meta WHERE key = 'tomb:' || ?1", [stem])?;
         Ok(())
     }
 
@@ -678,18 +645,6 @@ fn path_str(p: &Path) -> String {
 }
 
 /// Records that the file at `path` belongs to a deleted row, keyed by its file stem.
-fn write_tomb(conn: &Connection, path: &Path) -> rusqlite::Result<()> {
-    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-        return Ok(());
-    };
-    conn.execute(
-        "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-        params![format!("{TOMB}{stem}"), path_str(path)],
-    )?;
-    Ok(())
-}
-
-/// Escapes `%`, `_` and `\` for `LIKE … ESCAPE '\'`.
 pub fn like_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -731,7 +686,7 @@ pub mod tests {
 
     #[test]
     fn insert_search_delete() {
-        let (mut s, dir) = temp_store();
+        let (s, dir) = temp_store();
         let a = s.insert(&new("hello world", 1)).unwrap();
         s.insert(&new("100% sure_thing", 2)).unwrap();
         let f = s
@@ -760,7 +715,7 @@ pub mod tests {
             Some("attempted")
         );
         assert_eq!(s.kept_audio().unwrap(), vec![(f, "x.wav".to_string())]);
-        assert_eq!(s.delete(a).unwrap(), None);
+        s.delete(a).unwrap();
         assert!(s.get(a).unwrap().is_none());
         let reader = Store::open_read(&dir.join("t.db")).unwrap();
         assert_eq!(reader.search("", 10).unwrap().len(), 2);
@@ -1032,43 +987,28 @@ b"
         assert!(s.set_audio_path(id, a, b).unwrap());
         assert!(!s.clear_audio_if_matches(id, a).unwrap());
         assert!(s.clear_audio_if_matches(id, b).unwrap());
-        assert!(s.link_audio_if_unset(id, a).unwrap());
-        assert!(!s.link_audio_if_unset(id, b).unwrap(), "already linked");
     }
 
     #[test]
-    fn delete_tombstones_audio_atomically() {
-        let (mut s, _) = temp_store();
+    fn delete_before_leaves_newer_rows() {
+        let (s, _) = temp_store();
         let id = s
             .insert(&NewRow {
-                audio_path: Some("failed/123.wav"),
+                audio_path: Some("spool/5.wav"),
                 status: FAILED,
                 ..new("", 1)
             })
             .unwrap();
-        assert_eq!(s.delete(id).unwrap().as_deref(), Some("failed/123.wav"));
-        assert_eq!(
-            s.tombstones().unwrap(),
-            [("123".to_string(), "failed/123.wav".to_string())]
-        );
-        s.clear_tombstone("123").unwrap();
-        assert!(s.tombstones().unwrap().is_empty());
-        let id = s
-            .insert(&NewRow {
-                audio_path: Some("failed/5.wav"),
-                status: FAILED,
-                ..new("", 1)
-            })
-            .unwrap();
-        s.insert(&new("newer", 100)).unwrap();
-        assert_eq!(s.delete_before(50).unwrap(), ["failed/5.wav"]);
+        let newer = s.insert(&new("newer", 100)).unwrap();
+        assert_eq!(s.audio_before(50).unwrap(), [(id, "spool/5.wav".into())]);
+        s.delete_before(50).unwrap();
         assert!(s.get(id).unwrap().is_none());
-        assert_eq!(s.tombstones().unwrap().len(), 1);
+        assert!(s.get(newer).unwrap().is_some());
     }
 
     #[test]
     fn retry_applies_only_to_the_audio_it_read() {
-        let (mut s, _) = temp_store();
+        let (s, _) = temp_store();
         let wav = Path::new("failed/7.wav");
         let id = s
             .insert(&NewRow {
@@ -1085,8 +1025,11 @@ b"
             (r.text.as_str(), r.status.as_str(), r.model.as_deref()),
             ("hello", OK, Some("m"))
         );
-        assert_eq!((r.error, r.audio_path), (None, None));
-        assert_eq!(s.tombstones().unwrap().len(), 1, "file deletion is owed");
+        assert_eq!(
+            (r.error, r.audio_path.as_deref()),
+            (None, Some("failed/7.wav"))
+        );
+        assert!(s.clear_audio_if_matches(id, wav).unwrap());
         assert!(!s.apply_retry(id, wav, "again", "m").unwrap());
         s.delete(id).unwrap();
         assert!(

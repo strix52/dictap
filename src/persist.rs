@@ -2,7 +2,7 @@
 //!
 //! `decide_commit` is the only place that turns a provider outcome plus the capture's terminal
 //! state into a status, a stored model/error and an audio rule. `persist_dictation` applies
-//! that decision to the database and the WAV in a crash-safe order, and `recover` reconciles
+//! that decision to the database and the WAV in a crash-safe order, and `recover` checks
 //! whatever a crash left between those steps. File operations go through `AudioFs` so tests
 //! can fail them one at a time against a real temporary SQLite database.
 
@@ -10,7 +10,7 @@ use crate::capture::{AudioState, CaptureReport};
 use crate::event::SessionId;
 use crate::outcome::{Failure, TranscriptOutcome};
 use crate::store::{self, NewRow, Store};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
@@ -142,7 +142,7 @@ pub fn decide_commit(
 pub trait AudioFs {
     fn exists(&self, p: &Path) -> io::Result<bool>;
     /// Never replaces an existing destination.
-    fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
+    fn link(&self, from: &Path, to: &Path) -> io::Result<()>;
     fn remove(&self, p: &Path) -> io::Result<()>;
     fn len(&self, p: &Path) -> u64;
 }
@@ -154,14 +154,8 @@ impl AudioFs for RealFs {
         p.try_exists()
     }
 
-    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-        if to.try_exists()? {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "destination exists",
-            ));
-        }
-        std::fs::rename(from, to)
+    fn link(&self, from: &Path, to: &Path) -> io::Result<()> {
+        std::fs::hard_link(from, to)
     }
 
     fn remove(&self, p: &Path) -> io::Result<()> {
@@ -174,14 +168,14 @@ impl AudioFs for RealFs {
 }
 
 /// Removal that treats "already gone" as done.
-fn gone(fs: &dyn AudioFs, p: &Path) -> io::Result<()> {
+pub(crate) fn gone(fs: &dyn AudioFs, p: &Path) -> io::Result<()> {
     match fs.remove(p) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
 }
 
-/// The app's two audio folders.
+/// Current spool and the legacy failed-recording folder.
 #[derive(Clone, Debug)]
 pub struct Dirs {
     pub spool: PathBuf,
@@ -223,9 +217,7 @@ pub struct Persisted {
     pub audio: Option<PathBuf>,
 }
 
-/// Makes a decision durable: row first (it references the real spool file), then the move or
-/// delete, and only then does the caller deliver. A failure after the insert leaves a state
-/// `recover` understands; nothing is ever deleted while a row still needs it.
+/// Commit history before removing successful audio. Failed recordings keep their spool path.
 pub fn persist_dictation(
     store: &Store,
     fs: &dyn AudioFs,
@@ -236,19 +228,13 @@ pub fn persist_dictation(
     let d = c.decision;
     let has_audio = c.audio != AudioState::Absent && fs.exists(&spool).unwrap_or(true);
     if d.nothing_heard {
-        let mut audio = None;
-        if has_audio {
-            // Persist the disposition before removal so failed cleanup cannot be imported
-            // as a failed dictation on restart.
-            store.tombstone_audio(&spool)?;
-            match gone(fs, &spool) {
-                Ok(()) => store.clear_tombstone(&c.session.0.to_string())?,
-                Err(e) => {
-                    log::warn!("session {}: removing silent recording: {e}", c.session.0);
-                    audio = Some(spool);
-                }
+        let audio = has_audio.then_some(spool).filter(|path| {
+            if let Err(e) = gone(fs, path) {
+                log::warn!("session {}: removing silent recording: {e}", c.session.0);
+                return true;
             }
-        }
+            false
+        });
         return Ok(Persisted {
             row_id: None,
             fresh: true,
@@ -274,22 +260,7 @@ pub fn persist_dictation(
         });
     }
     let mut audio = has_audio.then(|| spool.clone());
-    if has_audio && d.keep_audio {
-        let dest = dirs.failed_path(c.session);
-        match fs.exists(&dest) {
-            Ok(false) => match fs.rename(&spool, &dest) {
-                Ok(()) => {
-                    // A failed update leaves the row on the old path; recovery relinks it.
-                    if !matches!(store.set_audio_path(row, &spool, &dest), Ok(true)) {
-                        log::warn!("session {}: audio path update failed", c.session.0);
-                    }
-                    audio = Some(dest);
-                }
-                Err(e) => log::warn!("session {}: keeping audio failed: {e}", c.session.0),
-            },
-            _ => log::warn!("session {}: kept-audio name is taken", c.session.0),
-        }
-    } else if has_audio {
+    if has_audio && !d.keep_audio {
         match gone(fs, &spool) {
             Ok(()) => {
                 audio = None;
@@ -307,272 +278,213 @@ pub fn persist_dictation(
     })
 }
 
-#[derive(Debug, Default, PartialEq)]
-pub struct RecoverReport {
-    pub imported: u32,
-    pub relinked: u32,
-    pub cleaned: u32,
-    pub conflicts: u32,
+/// App-owned WAVs, including names left by older builds.
+fn wavs(dir: &Path) -> impl Iterator<Item = PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+        })
 }
 
-/// Numeric-named WAVs (`<digits>.wav`, within i64) found in the audio folders.
-fn scan(dirs: &Dirs) -> BTreeMap<i64, (Option<PathBuf>, Option<PathBuf>)> {
-    let mut found: BTreeMap<i64, (Option<PathBuf>, Option<PathBuf>)> = BTreeMap::new();
-    for (i, dir) in [&dirs.spool, &dirs.failed].into_iter().enumerate() {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            if !entry.file_type().is_ok_and(|t| t.is_file()) {
-                continue;
-            }
-            let path = entry.path();
-            let Some(stem) = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .and_then(|n| n.strip_suffix(".wav"))
-            else {
-                continue;
-            };
-            let Ok(n) = stem.parse::<i64>() else { continue };
-            if n <= 0 || n.to_string() != stem {
-                continue;
-            }
-            let slot = found.entry(n).or_default();
-            if i == 0 {
-                slot.0 = Some(path);
-            } else {
-                slot.1 = Some(path);
-            }
-        }
+fn session_number(stem: &str) -> Option<i64> {
+    let id = stem.parse::<i64>().ok()?;
+    (id > 0 && id.to_string() == stem).then_some(id)
+}
+
+fn wav_session(path: &Path) -> Option<i64> {
+    if path.extension()? != "wav" {
+        return None;
     }
-    found
+    session_number(path.file_stem()?.to_str()?)
 }
 
-/// The allocator's floor: nothing at or below this may be issued as a new session id.
+/// The allocator's floor includes recordings whose rows may not exist yet.
 pub fn highest_known_session(store: &Store, dirs: &Dirs) -> u64 {
     let rows = store.max_native_session().unwrap_or(0);
-    let files = scan(dirs).keys().next_back().copied().unwrap_or(0);
-    let tombs = store
-        .tombstones()
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|(s, _)| s.parse::<i64>().ok())
+    let files = wavs(&dirs.spool)
+        .chain(wavs(&dirs.failed))
+        .filter_map(|path| wav_session(&path))
         .max()
         .unwrap_or(0);
-    rows.max(files).max(tombs).max(0) as u64
+    rows.max(files).max(0) as u64
 }
 
-/// Deletes files whose rows were deleted, skipping `pinned` ones (a worker still reads them).
-/// A tombstone is cleared only once every candidate file is confirmed gone.
-pub fn cleanup_tombstones(store: &Store, fs: &dyn AudioFs, dirs: &Dirs, pinned: &HashSet<PathBuf>) {
-    let Ok(tombs) = store.tombstones() else {
-        return;
-    };
-    for (stem, path) in tombs {
-        let path = PathBuf::from(path);
-        let mut candidates = Vec::new();
-        if dirs.owns(&path) {
-            candidates.push(path.clone());
-        } else {
-            log::warn!("tombstone {stem}: path is outside the audio folders; not touching it");
-        }
-        if let Ok(n) = stem.parse::<i64>()
-            && n > 0
-            && n.to_string() == stem
-        {
-            for p in [
+pub fn recover(store: &Store, fs: &dyn AudioFs, dirs: &Dirs) {
+    if let Err(e) = sweep_audio(store, fs, dirs) {
+        log::error!("audio recovery: {e}");
+    }
+}
+
+fn sweep_audio(store: &Store, fs: &dyn AudioFs, dirs: &Dirs) -> rusqlite::Result<()> {
+    let mut pending_legacy = Vec::new();
+    for (stem, path) in store.legacy_audio_deletions()? {
+        let mut candidates = vec![PathBuf::from(path)];
+        if let Some(n) = session_number(&stem) {
+            candidates.extend([
                 dirs.spool_path(SessionId(n as u64)),
                 dirs.failed_path(SessionId(n as u64)),
-            ] {
-                if !candidates.contains(&p) {
-                    candidates.push(p);
-                }
+            ]);
+        }
+        let mut complete = true;
+        for path in candidates {
+            if dirs.owns(&path)
+                && store.row_for_audio(&path)?.is_none()
+                && !remove_for_sweep(fs, &path)
+            {
+                pending_legacy.push(path);
+                complete = false;
             }
         }
-        if candidates.iter().any(|c| pinned.contains(c)) {
-            continue;
-        }
-        let mut all_gone = true;
-        for c in &candidates {
-            if let Err(e) = gone(fs, c) {
-                log::warn!("tombstone {stem}: removing {} failed: {e}", c.display());
-                all_gone = false;
-            }
-        }
-        if all_gone {
-            let _ = store.clear_tombstone(&stem);
+        if complete {
+            store.clear_legacy_audio_deletion(&stem)?;
         }
     }
-}
 
-/// Reconciles rows, files and tombstones after a crash or at every start. Idempotent.
-pub fn recover(store: &Store, fs: &dyn AudioFs, dirs: &Dirs) -> RecoverReport {
-    let mut rep = RecoverReport::default();
-    cleanup_tombstones(store, fs, dirs, &HashSet::new());
-    let owed: HashSet<String> = store
-        .tombstones()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(s, _)| s)
-        .collect();
-    for (n, (spool, failed)) in scan(dirs) {
-        if owed.contains(&n.to_string()) {
-            continue; // deleted on purpose; removal is still owed, never re-import
-        }
-        let id = SessionId(n as u64);
-        match (spool, failed) {
-            (Some(s), Some(f)) => {
-                rep.conflicts += 1;
-                log::warn!("recover {n}: audio exists in both folders; keeping both");
-                let referenced = [&s, &f]
-                    .iter()
-                    .any(|p| matches!(store.row_for_audio(p), Ok(Some(_))));
-                let native_pointing = store.native_row(id).ok().flatten().is_some_and(|r| {
-                    r.audio_path
-                        .is_some_and(|p| Path::new(&p) == s || Path::new(&p) == f)
-                });
-                if !referenced && !native_pointing {
-                    reconcile(store, fs, dirs, id, &f, false, &mut rep);
-                }
+    let mut by_session: BTreeMap<i64, [Option<PathBuf>; 2]> = BTreeMap::new();
+    for (folder, dir) in [&dirs.spool, &dirs.failed].into_iter().enumerate() {
+        for path in wavs(dir) {
+            if pending_legacy.contains(&path) {
+                continue;
             }
-            (Some(p), None) => reconcile(store, fs, dirs, id, &p, true, &mut rep),
-            (None, Some(p)) => reconcile(store, fs, dirs, id, &p, false, &mut rep),
-            (None, None) => {}
+            if let Some(n) = wav_session(&path) {
+                by_session.entry(n).or_default()[folder] = Some(path);
+            } else if store.row_for_audio(&path)?.is_none() {
+                remove_for_sweep(fs, &path);
+            }
         }
     }
-    // References to files that no longer exist (deleted before the path was cleared).
-    for (id, path) in store.kept_audio().unwrap_or_default() {
+    for (n, files) in by_session {
+        sweep_session(store, fs, dirs, SessionId(n as u64), files)?;
+    }
+    for (row, path) in store.kept_audio()? {
         let path = PathBuf::from(path);
-        if dirs.owns(&path) && matches!(fs.exists(&path), Ok(false)) {
-            let _ = store.clear_audio_if_matches(id, &path);
+        if matches!(fs.exists(&path), Ok(false)) {
+            store.clear_audio_if_matches(row, &path)?;
         }
     }
-    if rep != RecoverReport::default() {
-        log::info!("recovery: {rep:?}");
-    }
-    rep
+    Ok(())
 }
 
-fn reconcile(
+fn sweep_session(
     store: &Store,
     fs: &dyn AudioFs,
     dirs: &Dirs,
     id: SessionId,
-    path: &Path,
-    in_spool: bool,
-    rep: &mut RecoverReport,
-) {
-    if let Ok(Some(row)) = store.row_for_audio(path) {
-        if !in_spool {
-            return;
-        }
-        if row.status == store::OK {
-            // A clean result whose recording was due for deletion.
-            if gone(fs, path).is_ok() {
-                let _ = store.clear_audio_if_matches(row.id, path);
-                rep.cleaned += 1;
+    [current, legacy]: [Option<PathBuf>; 2],
+) -> rusqlite::Result<()> {
+    let canonical = dirs.spool_path(id);
+    let current_row = match &current {
+        Some(path) => store.row_for_audio(path)?,
+        None => None,
+    };
+    let legacy_row = match &legacy {
+        Some(path) => store.row_for_audio(path)?,
+        None => None,
+    };
+    if current_row.is_none() && legacy_row.is_none() {
+        match store.native_row(id)? {
+            Some(row) => {
+                // A crash during migration can leave the row pointing at the other location.
+                if let Some(expected) = row.audio_path.as_deref().map(Path::new)
+                    && (expected == canonical || expected == dirs.failed_path(id))
+                    && matches!(fs.exists(expected), Ok(false))
+                    && let Some(path) = current.as_ref().or(legacy.as_ref())
+                {
+                    store.set_audio_path(row.id, expected, path)?;
+                }
             }
-        } else {
-            let dest = dirs.failed_path(id);
-            if matches!(fs.exists(&dest), Ok(false)) && fs.rename(path, &dest).is_ok() {
-                let _ = store.set_audio_path(row.id, path, &dest);
-                rep.relinked += 1;
-            }
-        }
-        return;
-    }
-    match store.native_row(id) {
-        Ok(Some(row)) => match row.audio_path.map(PathBuf::from) {
             None => {
-                if matches!(store.link_audio_if_unset(row.id, path), Ok(true)) {
-                    rep.relinked += 1;
+                if let Some(path) = legacy.as_ref().or(current.as_ref()) {
+                    recover_recording(store, id, path)?;
                 }
             }
-            Some(old) if old != path => {
-                if old == dirs.spool_path(id) && !in_spool {
-                    // Moved to the kept folder but the row never learned of it.
-                    if matches!(store.set_audio_path(row.id, &old, path), Ok(true)) {
-                        rep.relinked += 1;
-                    }
-                } else {
-                    log::warn!("recover {}: row points elsewhere; leaving the file", id.0);
-                }
-            }
-            Some(_) => {}
-        },
-        Ok(None) => orphan(store, fs, dirs, id, path, in_spool, rep),
-        Err(e) => log::error!("recover {}: {e}", id.0),
+        }
     }
+
+    for path in current.into_iter().chain(legacy) {
+        match store.row_for_audio(&path)? {
+            None => {
+                remove_for_sweep(fs, &path);
+            }
+            Some(row) if row.status == store::OK => {
+                if remove_for_sweep(fs, &path) {
+                    store.clear_audio_if_matches(row.id, &path)?;
+                }
+            }
+            Some(row) => {
+                if row.error.as_deref() == Some("Recovered") && row.duration_ms.is_none() {
+                    match crate::audio::repair(&path) {
+                        Ok(ms) => store.set_audio_duration(row.id, &path, ms as i64)?,
+                        Err(e) => log::warn!("recover {}: could not repair WAV: {e}", id.0),
+                    }
+                }
+                if path != canonical && matches!(fs.exists(&canonical), Ok(false)) {
+                    // Keep the old link until the row points at the new one.
+                    match fs.link(&path, &canonical) {
+                        Ok(()) => {
+                            if store.set_audio_path(row.id, &path, &canonical)?
+                                && store.row_for_audio(&path)?.is_none()
+                            {
+                                remove_for_sweep(fs, &path);
+                            }
+                        }
+                        Err(e) => log::warn!(
+                            "recover {}: keeping legacy audio at {}: {e}",
+                            id.0,
+                            path.display()
+                        ),
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
-/// A WAV no row knows about: a crash before the row was written, or a legacy file.
-fn orphan(
-    store: &Store,
-    fs: &dyn AudioFs,
-    dirs: &Dirs,
-    id: SessionId,
-    path: &Path,
-    in_spool: bool,
-    rep: &mut RecoverReport,
-) {
-    let duration = match crate::audio::repair(path) {
-        Ok(d) => d,
-        Err(e) => {
-            // Not evidence the recording is empty: keep it for a human.
-            log::warn!("recover {}: cannot repair, keeping: {e}", id.0);
-            return;
-        }
-    };
-    if duration < 300 {
-        if gone(fs, path).is_ok() {
-            rep.cleaned += 1;
-        }
-        return;
+fn remove_for_sweep(fs: &dyn AudioFs, path: &Path) -> bool {
+    if let Err(e) = gone(fs, path) {
+        log::warn!("recovery: removing {}: {e}", path.display());
+        return false;
     }
-    let path_str = path.to_string_lossy();
-    let row = NewRow {
-        created_ms: id.0 as i64,
-        duration_ms: Some(duration as i64),
-        status: store::FAILED,
-        error: Some("Recovered after crash"),
-        audio_path: Some(&path_str),
-        ..Default::default()
-    };
-    let (row_id, fresh) = match store.insert_dictation_once(id, &row) {
-        Ok(r) => r,
-        Err(e) => {
-            log::error!("recover {}: {e}", id.0);
-            return;
-        }
-    };
-    if !fresh {
-        return;
-    }
-    rep.imported += 1;
-    if in_spool {
-        let dest = dirs.failed_path(id);
-        if matches!(fs.exists(&dest), Ok(false)) && fs.rename(path, &dest).is_ok() {
-            let _ = store.set_audio_path(row_id, path, &dest);
-        }
-    }
+    true
+}
+
+fn recover_recording(store: &Store, id: SessionId, path: &Path) -> rusqlite::Result<()> {
+    store.insert_dictation_once(
+        id,
+        &NewRow {
+            created_ms: id.0 as i64,
+            status: store::FAILED,
+            error: Some("Recovered"),
+            audio_path: Some(&path.to_string_lossy()),
+            ..Default::default()
+        },
+    )?;
+    Ok(())
 }
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Retention {
     pub removed: u32,
-    /// Files over the limit that could not go (pinned by a worker, or removal failed).
+    /// Files skipped during trimming or still present after a removal error.
     pub excess: u32,
 }
 
-/// Trims usable unwarned recordings first, oldest within each group, never touching
-/// `pinned` files. Expired audio loses its reference; the history text stays.
+/// Trims usable unwarned recordings first, oldest within each group. The caller can
+/// exclude rows with an active Retry. Expired audio loses its reference.
 pub fn enforce_retention(
     store: &Store,
     fs: &dyn AudioFs,
     max_files: usize,
     max_bytes: u64,
-    pinned: &HashSet<PathBuf>,
+    dirs: &Dirs,
+    can_remove: impl Fn(i64) -> bool,
 ) -> Retention {
     let mut out = Retention::default();
     let Ok(kept) = store.kept_audio() else {
@@ -585,7 +497,7 @@ pub fn enforce_retention(
             break;
         }
         let path = PathBuf::from(path);
-        if pinned.contains(&path) {
+        if !dirs.owns(&path) || !can_remove(id) {
             out.excess += 1;
             continue;
         }
@@ -616,7 +528,7 @@ mod tests {
 
     #[derive(Default)]
     struct FaultFs {
-        fail_rename: AtomicBool,
+        fail_link: AtomicBool,
         fail_remove: AtomicBool,
     }
 
@@ -624,11 +536,11 @@ mod tests {
         fn exists(&self, p: &Path) -> io::Result<bool> {
             RealFs.exists(p)
         }
-        fn rename(&self, a: &Path, b: &Path) -> io::Result<()> {
-            if self.fail_rename.load(Ordering::SeqCst) {
-                return Err(io::Error::other("injected rename failure"));
+        fn link(&self, a: &Path, b: &Path) -> io::Result<()> {
+            if self.fail_link.load(Ordering::SeqCst) {
+                return Err(io::Error::other("injected link failure"));
             }
-            RealFs.rename(a, b)
+            RealFs.link(a, b)
         }
         fn remove(&self, p: &Path) -> io::Result<()> {
             if self.fail_remove.load(Ordering::SeqCst) {
@@ -833,13 +745,14 @@ mod tests {
     }
 
     #[test]
-    fn kept_audio_moves_and_the_row_follows() {
+    fn failed_audio_stays_at_its_spool_path_across_startup() {
         let e = env();
         wav(&e.dirs.spool_path(SessionId(11)), 500);
         let p = commit(&e, 11, &keep_decision(), AudioState::Finalized);
-        let dest = e.dirs.failed_path(SessionId(11));
+        let dest = e.dirs.spool_path(SessionId(11));
         assert_eq!(p.audio.as_deref(), Some(dest.as_path()));
-        assert!(dest.exists() && !e.dirs.spool_path(SessionId(11)).exists());
+        recover(&e.store, &RealFs, &e.dirs);
+        assert!(dest.exists() && !e.dirs.failed_path(SessionId(11)).exists());
         assert_eq!(
             rows(&e)[0].audio_path.as_deref(),
             Some(dest.to_str().unwrap())
@@ -861,70 +774,48 @@ mod tests {
         assert!(rows(&e).is_empty());
     }
 
-    // ---- persistence fault suite (V2 items 1-15) ----
-
-    /// 1. A valid orphan is repaired and becomes exactly one failed row, twice over.
     #[test]
-    fn crash_before_insert_recovers_one_row_idempotently() {
+    fn orphan_recovers_once_and_keeps_its_spool_path() {
         let e = env();
-        wav(&e.dirs.spool_path(SessionId(1000)), 800);
+        let spool = e.dirs.spool_path(SessionId(1000));
+        wav(&spool, 800);
         for _ in 0..2 {
             recover(&e.store, &RealFs, &e.dirs);
         }
-        let r = rows(&e);
-        assert_eq!(r.len(), 1);
-        assert_eq!(r[0].status, store::FAILED);
-        assert!(e.dirs.failed_path(SessionId(1000)).exists());
-        assert!(!e.dirs.spool_path(SessionId(1000)).exists());
-        assert_eq!(
-            r[0].audio_path.as_deref(),
-            Some(e.dirs.failed_path(SessionId(1000)).to_str().unwrap())
-        );
+        let rows = rows(&e);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, store::FAILED);
+        assert_eq!(rows[0].error.as_deref(), Some("Recovered"));
+        assert_eq!(rows[0].audio_path.as_deref(), spool.to_str());
+        assert!(spool.exists());
     }
 
-    /// 2. Row inserted pointing at the spool file, crash before the rename.
     #[test]
-    fn crash_after_insert_before_move_keeps_one_row() {
+    fn restart_repairs_a_recording_after_its_recovered_row_was_saved() {
         let e = env();
-        let spool = e.dirs.spool_path(SessionId(20));
-        wav(&spool, 500);
-        let s = spool.to_string_lossy();
-        e.store
-            .insert_dictation_once(
-                SessionId(20),
-                &NewRow {
-                    status: store::PROVISIONAL,
-                    text: "partial",
-                    audio_path: Some(&s),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        for _ in 0..2 {
-            recover(&e.store, &RealFs, &e.dirs);
-        }
-        let r = rows(&e);
-        assert_eq!(r.len(), 1);
-        assert_eq!(r[0].text, "partial");
-        let kept = e.dirs.failed_path(SessionId(20));
-        assert!(kept.exists());
-        assert_eq!(r[0].audio_path.as_deref(), Some(kept.to_str().unwrap()));
+        let id = SessionId(1100);
+        let path = e.dirs.spool_path(id);
+        wav(&path, 400);
+        recover_recording(&e.store, id, &path).unwrap();
+        assert_eq!(rows(&e)[0].duration_ms, None);
+        recover(&e.store, &RealFs, &e.dirs);
+        assert_eq!(rows(&e)[0].duration_ms, Some(400));
+        assert!(path.exists());
     }
 
-    /// 3. The rename happened but the path update did not.
     #[test]
-    fn moved_file_with_stale_row_path_is_relinked() {
+    fn old_rename_with_stale_row_path_is_recovered() {
         let e = env();
-        let spool = e.dirs.spool_path(SessionId(30));
-        let kept = e.dirs.failed_path(SessionId(30));
-        wav(&kept, 500);
-        let s = spool.to_string_lossy();
+        let sid = SessionId(30);
+        let spool = e.dirs.spool_path(sid);
+        let legacy = e.dirs.failed_path(sid);
+        wav(&legacy, 500);
         e.store
             .insert_dictation_once(
-                SessionId(30),
+                sid,
                 &NewRow {
                     status: store::FAILED,
-                    audio_path: Some(&s),
+                    audio_path: spool.to_str(),
                     ..Default::default()
                 },
             )
@@ -932,44 +823,36 @@ mod tests {
         for _ in 0..2 {
             recover(&e.store, &RealFs, &e.dirs);
         }
-        assert_eq!(rows(&e).len(), 1);
-        assert_eq!(
-            rows(&e)[0].audio_path.as_deref(),
-            Some(kept.to_str().unwrap())
-        );
+        assert!(spool.exists());
+        assert!(!legacy.exists());
+        let rows = rows(&e);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].audio_path.as_deref(), spool.to_str());
     }
 
-    /// 4. A failing rename leaves the row on the real spool path, not a made-up one.
     #[test]
-    fn failed_rename_keeps_the_spool_reference() {
+    fn legacy_link_failure_leaves_the_original_path_usable() {
         let e = env();
-        let spool = e.dirs.spool_path(SessionId(40));
-        wav(&spool, 500);
+        let sid = SessionId(40);
+        let legacy = e.dirs.failed_path(sid);
+        let spool = e.dirs.spool_path(sid);
+        wav(&legacy, 500);
+        e.store
+            .insert(&NewRow {
+                status: store::FAILED,
+                audio_path: legacy.to_str(),
+                ..Default::default()
+            })
+            .unwrap();
         let fs = FaultFs::default();
-        fs.fail_rename.store(true, Ordering::SeqCst);
-        let p = persist_dictation(
-            &e.store,
-            &fs,
-            &e.dirs,
-            &Commit {
-                session: SessionId(40),
-                created_ms: 40,
-                duration_ms: 500,
-                decision: &keep_decision(),
-                audio: AudioState::Finalized,
-            },
-        )
-        .unwrap();
-        assert_eq!(p.audio.as_deref(), Some(spool.as_path()));
-        assert!(spool.exists());
-        assert_eq!(
-            rows(&e)[0].audio_path.as_deref(),
-            Some(spool.to_str().unwrap())
-        );
-        // Recovery then finishes the move once the filesystem cooperates.
+        fs.fail_link.store(true, Ordering::SeqCst);
+        recover(&e.store, &fs, &e.dirs);
+        assert!(legacy.exists());
+        assert_eq!(rows(&e)[0].audio_path.as_deref(), legacy.to_str());
         recover(&e.store, &RealFs, &e.dirs);
-        assert!(e.dirs.failed_path(SessionId(40)).exists());
-        assert_eq!(rows(&e).len(), 1);
+        assert!(!legacy.exists());
+        assert!(spool.exists());
+        assert_eq!(rows(&e)[0].audio_path.as_deref(), spool.to_str());
     }
 
     /// 5. A clean row exists but the delete never happened.
@@ -1051,178 +934,108 @@ mod tests {
         assert!(rows(&e).is_empty());
     }
 
-    /// 8. A legacy row (no native identity) that references a file is not imported again.
     #[test]
-    fn legacy_referenced_audio_is_not_duplicated() {
+    fn orphan_in_legacy_folder_moves_to_spool() {
         let e = env();
-        let kept = e.dirs.failed_path(SessionId(80));
-        wav(&kept, 500);
-        let s = kept.to_string_lossy();
+        let id = SessionId(90);
+        let legacy = e.dirs.failed_path(id);
+        let spool = e.dirs.spool_path(id);
+        wav(&legacy, 700);
+        recover(&e.store, &RealFs, &e.dirs);
+        assert_eq!(rows(&e)[0].audio_path.as_deref(), spool.to_str());
+        assert!(!legacy.exists());
+        assert!(spool.exists());
+    }
+
+    #[test]
+    fn interrupted_migration_drops_the_extra_link() {
+        let e = env();
+        let id = SessionId(100);
+        let spool = e.dirs.spool_path(id);
+        let legacy = e.dirs.failed_path(id);
+        wav(&legacy, 700);
+        let original = std::fs::read(&legacy).unwrap();
+        std::fs::hard_link(&legacy, &spool).unwrap();
         e.store
             .insert(&NewRow {
                 status: store::FAILED,
-                audio_path: Some(&s),
-                created_ms: 80,
+                audio_path: legacy.to_str(),
                 ..Default::default()
             })
             .unwrap();
-        for _ in 0..2 {
-            recover(&e.store, &RealFs, &e.dirs);
-        }
-        assert_eq!(rows(&e).len(), 1);
-        assert!(kept.exists());
-    }
-
-    /// 9. An unreferenced file in the kept folder becomes one recovered row.
-    #[test]
-    fn legacy_unreferenced_failed_file_becomes_one_row() {
-        let e = env();
-        let kept = e.dirs.failed_path(SessionId(90));
-        wav(&kept, 700);
-        for _ in 0..2 {
-            recover(&e.store, &RealFs, &e.dirs);
-        }
-        let r = rows(&e);
-        assert_eq!(r.len(), 1);
-        assert_eq!(r[0].audio_path.as_deref(), Some(kept.to_str().unwrap()));
-    }
-
-    /// 10. The same id in both folders: neither is overwritten or deleted.
-    #[test]
-    fn both_folders_conflict_preserves_both_files() {
-        let e = env();
-        let (s, f) = (
-            e.dirs.spool_path(SessionId(100)),
-            e.dirs.failed_path(SessionId(100)),
-        );
-        wav(&s, 500);
-        wav(&f, 700);
-        let before = (std::fs::read(&s).unwrap(), std::fs::read(&f).unwrap());
-        for _ in 0..2 {
-            let rep = recover(&e.store, &RealFs, &e.dirs);
-            assert!(rep.conflicts >= 1);
-        }
-        assert!(s.exists() && f.exists());
-        assert_eq!(
-            before,
-            (std::fs::read(&s).unwrap(), std::fs::read(&f).unwrap())
-        );
-        assert_eq!(rows(&e).len(), 1, "one recovered row, for the kept file");
-    }
-
-    /// 11. A file that cannot be repaired is not evidence of silence: keep it.
-    #[test]
-    fn unrepairable_file_is_kept_not_deleted() {
-        let e = env();
-        let p = e.dirs.spool_path(SessionId(110));
-        std::fs::write(&p, b"RIFF-truncated").unwrap();
-        for _ in 0..2 {
-            recover(&e.store, &RealFs, &e.dirs);
-        }
-        assert!(p.exists());
-        assert!(rows(&e).is_empty());
-    }
-
-    #[test]
-    fn short_recordings_are_cleaned_up() {
-        let e = env();
-        let p = e.dirs.spool_path(SessionId(111));
-        wav(&p, 100);
         recover(&e.store, &RealFs, &e.dirs);
-        assert!(!p.exists());
-        assert!(rows(&e).is_empty());
+        assert!(!legacy.exists());
+        assert_eq!(std::fs::read(&spool).unwrap(), original);
+        let rows = rows(&e);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].audio_path.as_deref(), spool.to_str());
     }
 
-    /// 12. Deleting a row tombstones its audio; a pinned file survives until released, and
-    ///     a restart never resurrects it.
     #[test]
-    fn delete_while_pinned_defers_removal_and_blocks_resurrection() {
-        let mut e = env();
-        let kept = e.dirs.failed_path(SessionId(120));
-        wav(&kept, 500);
-        let s = kept.to_string_lossy();
-        let (id, _) = e
-            .store
-            .insert_dictation_once(
-                SessionId(120),
-                &NewRow {
-                    status: store::FAILED,
-                    audio_path: Some(&s),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        e.store.delete(id).unwrap();
-        let pinned: HashSet<PathBuf> = [kept.clone()].into();
-        cleanup_tombstones(&e.store, &RealFs, &e.dirs, &pinned);
-        assert!(kept.exists(), "pinned file is not deleted");
-        // A restart in this state must not turn the file back into a dictation.
-        recover(&e.store, &RealFs, &e.dirs);
-        assert!(rows(&e).is_empty());
-        cleanup_tombstones(&e.store, &RealFs, &e.dirs, &HashSet::new());
-        assert!(!kept.exists());
-        assert!(e.store.tombstones().unwrap().is_empty());
+    fn sweep_keeps_short_and_unrepairable_orphans_and_removes_unreferenced_wavs() {
+        let e = env();
+        let broken = e.dirs.spool_path(SessionId(110));
+        let short = e.dirs.spool_path(SessionId(111));
+        let stray = e.dirs.spool.join("stray.wav");
+        std::fs::write(&broken, b"RIFF-truncated").unwrap();
+        std::fs::write(&stray, b"stray").unwrap();
+        wav(&short, 100);
+        for _ in 0..2 {
+            recover(&e.store, &RealFs, &e.dirs);
+        }
+        assert!(broken.exists() && short.exists() && !stray.exists());
+        let rows = rows(&e);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].duration_ms, Some(100));
+        assert_eq!(rows[1].duration_ms, None);
     }
 
-    /// 13. A failing delete keeps the tombstone; success (or NotFound) clears it.
     #[test]
-    fn tombstone_survives_failed_delete_and_clears_when_file_is_gone() {
-        let mut e = env();
-        let kept = e.dirs.failed_path(SessionId(130));
-        wav(&kept, 500);
-        let s = kept.to_string_lossy();
-        let (id, _) = e
-            .store
-            .insert_dictation_once(
-                SessionId(130),
-                &NewRow {
-                    status: store::FAILED,
-                    audio_path: Some(&s),
-                    ..Default::default()
-                },
-            )
+    fn pending_legacy_delete_does_not_recover_the_recording() {
+        let e = env();
+        let legacy = e.dirs.failed_path(SessionId(130));
+        let outside = e.dirs.spool.parent().unwrap().join("unowned.wav");
+        wav(&legacy, 500);
+        wav(&outside, 500);
+        e.store
+            .set_meta("tomb:130", legacy.to_str().unwrap())
             .unwrap();
-        e.store.delete(id).unwrap();
+        e.store
+            .set_meta("tomb:outside", outside.to_str().unwrap())
+            .unwrap();
         let fs = FaultFs::default();
         fs.fail_remove.store(true, Ordering::SeqCst);
-        cleanup_tombstones(&e.store, &fs, &e.dirs, &HashSet::new());
-        assert_eq!(e.store.tombstones().unwrap().len(), 1);
         recover(&e.store, &fs, &e.dirs);
-        assert!(rows(&e).is_empty(), "no resurrection while removal fails");
-        fs.fail_remove.store(false, Ordering::SeqCst);
-        cleanup_tombstones(&e.store, &fs, &e.dirs, &HashSet::new());
-        assert!(e.store.tombstones().unwrap().is_empty());
-        // Already-absent file: cleared idempotently.
-        e.store
-            .set_meta(
-                "tomb:131",
-                e.dirs.failed_path(SessionId(131)).to_str().unwrap(),
-            )
-            .unwrap();
-        cleanup_tombstones(&e.store, &fs, &e.dirs, &HashSet::new());
-        assert!(e.store.tombstones().unwrap().is_empty());
+        assert!(rows(&e).is_empty());
+        assert_eq!(e.store.legacy_audio_deletions().unwrap().len(), 1);
+        recover(&e.store, &RealFs, &e.dirs);
+        assert!(rows(&e).is_empty());
+        assert!(e.store.legacy_audio_deletions().unwrap().is_empty());
+        assert!(!legacy.exists() && outside.exists());
     }
 
     #[test]
-    fn tombstones_never_delete_outside_the_audio_folders() {
+    fn restart_finishes_audio_removal_after_successful_retry() {
         let e = env();
-        let outside = e.dirs.spool.parent().unwrap().join("precious.txt");
-        std::fs::write(&outside, b"keep me").unwrap();
-        e.store
-            .set_meta("tomb:precious", outside.to_str().unwrap())
-            .unwrap();
-        let sneaky = e.dirs.spool.join("..").join("precious.txt");
-        e.store
-            .set_meta("tomb:sneaky", sneaky.to_str().unwrap())
-            .unwrap();
-        cleanup_tombstones(&e.store, &RealFs, &e.dirs, &HashSet::new());
-        assert!(outside.exists());
-        assert!(!e.dirs.owns(&outside) && !e.dirs.owns(&sneaky));
+        let spool = e.dirs.spool_path(SessionId(142));
+        wav(&spool, 500);
+        let saved = commit(&e, 142, &keep_decision(), AudioState::Finalized);
+        assert!(
+            e.store
+                .apply_retry(saved.row_id.unwrap(), &spool, "fixed", "batch")
+                .unwrap()
+        );
+        assert!(spool.exists());
+        recover(&e.store, &RealFs, &e.dirs);
+        let rows = rows(&e);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "fixed");
+        assert!(rows[0].audio_path.is_none() && !spool.exists());
     }
 
-    /// 14. Retention skips pins and reruns when they are released; expiry keeps history.
+    /// Retention skips active Retry rows and leaves history text.
     #[test]
-    fn retention_skips_pins_and_keeps_text() {
+    fn retention_skips_active_retry_and_keeps_text() {
         let e = env();
         let mut paths = Vec::new();
         for n in 1..=4u64 {
@@ -1243,8 +1056,8 @@ mod tests {
                 .unwrap();
             paths.push(p);
         }
-        let pinned: HashSet<PathBuf> = [paths[0].clone()].into();
-        let r = enforce_retention(&e.store, &RealFs, 2, u64::MAX, &pinned);
+        let active = e.store.row_for_audio(&paths[0]).unwrap().unwrap().id;
+        let r = enforce_retention(&e.store, &RealFs, 2, u64::MAX, &e.dirs, |row| row != active);
         assert_eq!(
             r,
             Retention {
@@ -1258,9 +1071,9 @@ mod tests {
             rows(&e).iter().filter(|r| r.audio_path.is_some()).count(),
             2
         );
-        let r = enforce_retention(&e.store, &RealFs, 2, u64::MAX, &HashSet::new());
+        let r = enforce_retention(&e.store, &RealFs, 2, u64::MAX, &e.dirs, |_| true);
         assert_eq!(r.removed, 0);
-        let r = enforce_retention(&e.store, &RealFs, 1, u64::MAX, &HashSet::new());
+        let r = enforce_retention(&e.store, &RealFs, 1, u64::MAX, &e.dirs, |_| true);
         assert_eq!(r.removed, 1);
         assert!(!paths[0].exists());
     }
@@ -1308,7 +1121,8 @@ mod tests {
                 &RealFs,
                 if byte_cap { usize::MAX } else { 20 },
                 if byte_cap { size * 20 } else { u64::MAX },
-                &HashSet::new(),
+                &e.dirs,
+                |_| true,
             );
             assert_eq!(r.removed, 7);
             assert!(paths[0].exists() && paths[1].exists());
@@ -1340,7 +1154,7 @@ mod tests {
                 .unwrap();
             paths.push(p);
         }
-        let r = enforce_retention(&e.store, &RealFs, 20, u64::MAX, &HashSet::new());
+        let r = enforce_retention(&e.store, &RealFs, 20, u64::MAX, &e.dirs, |_| true);
         assert_eq!(r.removed, 5);
         assert!(paths[..5].iter().all(|p| !p.exists()));
         assert!(paths[5..].iter().all(|p| p.exists()));
@@ -1411,7 +1225,7 @@ mod tests {
     }
 
     #[test]
-    fn allocator_floor_covers_rows_files_and_tombstones() {
+    fn allocator_floor_covers_rows_and_recordings_in_both_folders() {
         let e = env();
         assert_eq!(highest_known_session(&e.store, &e.dirs), 0);
         e.store
@@ -1426,7 +1240,7 @@ mod tests {
         assert_eq!(highest_known_session(&e.store, &e.dirs), 500);
         wav(&e.dirs.spool_path(SessionId(900)), 100);
         assert_eq!(highest_known_session(&e.store, &e.dirs), 900);
-        e.store.set_meta("tomb:1200", "x").unwrap();
+        wav(&e.dirs.failed_path(SessionId(1200)), 100);
         assert_eq!(highest_known_session(&e.store, &e.dirs), 1200);
         std::fs::write(e.dirs.spool.join("abc.wav"), b"x").unwrap();
         std::fs::write(e.dirs.spool.join("007.wav"), b"x").unwrap();
@@ -1437,7 +1251,7 @@ mod tests {
         );
     }
     #[test]
-    fn review_save_only_complete_rename_failure_survives_restart() {
+    fn save_only_audio_survives_restart() {
         let e = env();
         let id = SessionId(900001);
         let spool = e.dirs.spool_path(id);
@@ -1448,11 +1262,9 @@ mod tests {
             &FinishDisposition::SaveOnly(Failure::Interrupted),
         );
         assert!(d.keep_audio);
-        let fs = FaultFs::default();
-        fs.fail_rename.store(true, Ordering::SeqCst);
         persist_dictation(
             &e.store,
-            &fs,
+            &RealFs,
             &e.dirs,
             &Commit {
                 session: id,
@@ -1465,10 +1277,7 @@ mod tests {
         .unwrap();
         assert!(spool.exists());
         recover(&e.store, &RealFs, &e.dirs);
-        assert!(
-            spool.exists() || e.dirs.failed_path(id).exists(),
-            "SaveOnly audio must survive restart after rename failure"
-        );
+        assert!(spool.exists(), "SaveOnly audio must survive restart");
     }
 
     #[test]

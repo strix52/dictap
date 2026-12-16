@@ -190,8 +190,8 @@ pub struct Capture {
 impl Capture {
     /// Stop recording. Idempotent. The thread finalizes whatever it has and sends `Finished`.
     pub fn stop(&self) {
-        self.queue.request_stop();
         self.stop.store(true, Ordering::Release);
+        self.queue.request_stop();
     }
 
     /// A handle with no thread behind it, plus an observer of its stop flag.
@@ -272,7 +272,7 @@ struct Open {
 
 /// Opens the microphone and the spool. Checks `stop` between the steps so a cancel during
 /// startup unwinds without creating a file. `Err` is the finished report.
-fn open(stop: &AtomicBool, wav: &Path) -> Result<Open, CaptureReport> {
+fn open(stop: &AtomicBool, queue: &LiveQueue, wav: &Path) -> Result<Open, CaptureReport> {
     let fail = |e: String| CaptureReport::absent(Some(e));
     let cancelled = || stop.load(Ordering::Acquire);
     let quiet = || CaptureReport::absent(None);
@@ -335,7 +335,15 @@ fn open(stop: &AtomicBool, wav: &Path) -> Result<Open, CaptureReport> {
     if cancelled() {
         return Err(quiet()); // core gave up while we were opening
     }
-    let spool = match WavSpool::create(wav) {
+    let created = {
+        // Stop takes the same lock before core can remove the file on Escape.
+        let _creating = queue.lock();
+        if cancelled() {
+            return Err(quiet());
+        }
+        WavSpool::create(wav)
+    };
+    let spool = match created {
         Ok(s) => s,
         Err(e) => {
             // A half-created file is the user's audio path: keep it for repair.
@@ -376,7 +384,7 @@ fn run(
         fatal,
         rate,
         mut spool,
-    } = match open(stop, wav) {
+    } = match open(stop, queue, wav) {
         Ok(o) => o,
         Err(report) => return report,
     };

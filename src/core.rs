@@ -6,7 +6,7 @@
 //! One dictation moves Idle → Starting → Recording → Finishing → committed. Finishing needs two
 //! independent facts before it can commit: the capture's terminal report (so the WAV is closed
 //! and its state known) and a provider outcome (Live, or Live then batch). Cancelling never
-//! renames an open WAV: an abandoned dictation whose capture is still running is parked in
+//! commits an active capture: an abandoned dictation whose capture is still running is parked in
 //! `retiring` until the capture reports, and new recordings are refused meanwhile.
 
 use crate::capture::{self, AudioState, Capture, CaptureReport, LiveQueue};
@@ -348,7 +348,7 @@ pub struct Core<R: Runtime = NativeRuntime> {
     next_job: u64,
     /// Rows saved without text while a worker for that session was still running.
     late_rows: HashMap<SessionId, i64>,
-    /// Cancelled or discarded sessions whose WAV is deleted once nothing holds it any more.
+    /// Discarded sessions with a capture still closing or an audio delete to retry.
     discard: HashSet<SessionId>,
     /// Async UI requests awaiting their one reply: request → window generation.
     pending_ui: HashMap<RequestId, u64>,
@@ -476,7 +476,6 @@ impl<R: Runtime> Core<R> {
             .rt
             .emit(Effect::SetAddChord(self.settings.add_word_chord()));
         let _ = std::fs::create_dir_all(&self.paths.spool);
-        let _ = std::fs::create_dir_all(&self.paths.failed);
         persist::recover(&self.store, &RealFs, &self.dirs);
         self.last_session = persist::highest_known_session(&self.store, &self.dirs);
         self.enforce_retention();
@@ -884,13 +883,12 @@ impl<R: Runtime> Core<R> {
         };
         cap.stop();
         ctx.cancel.store(true, Ordering::Release);
-        self.discard.insert(ctx.id);
+        self.remove_discarded_audio(ctx.id, true);
         let owner = HudOwner::Dictation(ctx.id);
         self.present(owner, HudCommand::Hide);
     }
 
-    /// Escape: ends the active dictation and keeps nothing — no paste, no history row, no
-    /// audio. The WAV goes once the capture and any fallback request reading it are done.
+    /// Escape cancels both workers and deletes the recording without creating a row.
     fn discard_active(&mut self) {
         let id = match std::mem::replace(&mut self.state, State::Idle) {
             State::Idle => return,
@@ -908,16 +906,16 @@ impl<R: Runtime> Core<R> {
                 if self.settings.sounds {
                     self.fx(Effect::Sound(false));
                 }
-                self.discard.insert(ctx.id);
+                self.remove_discarded_audio(ctx.id, true);
                 ctx.id
             }
             State::Finishing(f) => {
                 f.ctx.delivery.revoke();
                 f.ctx.cancel.store(true, Ordering::Release);
-                self.discard.insert(f.ctx.id);
-                if matches!(f.capture, CaptureStatus::Terminal(_)) {
-                    self.reap(f.ctx.id);
-                }
+                self.remove_discarded_audio(
+                    f.ctx.id,
+                    !matches!(f.capture, CaptureStatus::Terminal(_)),
+                );
                 f.ctx.id
             }
         };
@@ -927,14 +925,16 @@ impl<R: Runtime> Core<R> {
         self.notice("Cancelled", Tone::Info);
     }
 
-    /// Deletes a discarded session's WAV unless a fallback request is still reading it (then
-    /// its result does this). Only called once the capture is terminal.
-    fn reap(&mut self, session: SessionId) {
-        if !self.discard.contains(&session) || self.fallback_running(session) {
-            return;
+    fn remove_discarded_audio(&mut self, session: SessionId, capture_pending: bool) {
+        let result = persist::gone(&RealFs, &self.dirs.spool_path(session));
+        if let Err(e) = &result {
+            log::warn!("core {}: removing discarded audio: {e}", session.0);
         }
-        self.discard.remove(&session);
-        let _ = RealFs.remove(&self.dirs.spool_path(session));
+        if capture_pending || result.is_err() {
+            self.discard.insert(session);
+        } else {
+            self.discard.remove(&session);
+        }
     }
 
     fn fallback_running(&self, session: SessionId) -> bool {
@@ -1061,18 +1061,13 @@ impl<R: Runtime> Core<R> {
             }
             return;
         }
-        // Not ours any more (a start that was cancelled, or a late straggler).
-        if report.audio != AudioState::Absent {
-            if self.discard.contains(&session) {
-                self.reap(session);
-            } else {
-                log::warn!(
-                    "core {}: capture report for a finished session; startup recovery will pick up the audio",
-                    session.0
-                );
-            }
-        } else {
-            self.discard.remove(&session);
+        if self.discard.contains(&session) {
+            self.remove_discarded_audio(session, false);
+        } else if report.audio != AudioState::Absent {
+            log::warn!(
+                "core {}: late capture report; startup will recover the audio",
+                session.0
+            );
         }
     }
 
@@ -1306,7 +1301,7 @@ impl<R: Runtime> Core<R> {
         if matches!(f.capture, CaptureStatus::Terminal(_)) {
             self.commit(f);
         } else {
-            // Never rename a WAV the capture still has open.
+            // Wait for the final report before committing the recording.
             f.give_up = self.now.mono + FINISH_WAIT;
             self.present(
                 HudOwner::Dictation(f.ctx.id),
@@ -1372,7 +1367,9 @@ impl<R: Runtime> Core<R> {
         if decision.text.is_empty() && !report.silent() && self.worker_outstanding(session) {
             self.late_rows.insert(session, row);
         }
-        self.enforce_retention();
+        if persisted.audio.is_some() {
+            self.enforce_retention();
+        }
         self.prune_history();
         self.history_changed();
 
@@ -1452,21 +1449,6 @@ impl<R: Runtime> Core<R> {
         Some(entry)
     }
 
-    /// Audio files a running Retry still reads: neither retention nor delete may touch them.
-    fn pinned(&self) -> HashSet<PathBuf> {
-        self.jobs
-            .values()
-            .filter_map(|e| match &e.purpose {
-                Purpose::Retry { audio, .. } => Some(audio.clone()),
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn sweep(&mut self) {
-        persist::cleanup_tombstones(&self.store, &RealFs, &self.dirs, &self.pinned());
-    }
-
     fn batch_done(&mut self, job: JobId, result: Result<BatchText, GeminiError>) {
         let Some(entry) = self.take_job(job) else {
             return;
@@ -1487,7 +1469,7 @@ impl<R: Runtime> Core<R> {
                     return self.advance();
                 }
                 if self.discard.contains(&session) {
-                    self.reap(session);
+                    self.remove_discarded_audio(session, false);
                 } else {
                     let late = batch_outcome(result, "", Failure::NoLiveText);
                     self.settle_late(session, Some(&late));
@@ -1504,7 +1486,6 @@ impl<R: Runtime> Core<R> {
             }
             Purpose::KeyTest { .. } => {}
         }
-        self.sweep();
     }
 
     fn retry_done(
@@ -1524,6 +1505,9 @@ impl<R: Runtime> Core<R> {
             Ok(BatchText::Text(t)) => {
                 match self.store.apply_retry(row, audio, t.as_str(), BATCH_MODEL) {
                     Ok(true) => {
+                        if let Err(e) = self.remove_history_audio(row, audio) {
+                            log::warn!("retry {row}: {e:?}");
+                        }
                         self.history_changed();
                         self.notice("Retried — saved to history", Tone::Info);
                     }
@@ -1727,52 +1711,59 @@ impl<R: Runtime> Core<R> {
         Ok(())
     }
 
-    fn delete(&mut self, row: i64) -> Result<(), ActionFailure> {
-        // A Retry still reading this row's audio is cancelled; its file goes when it exits.
+    fn cancel_retry(&mut self, row: i64) {
         if let Some(job) = self.by_row.remove(&row)
             && let Some(e) = self.jobs.get(&job)
         {
             e.cancel.store(true, Ordering::Release);
         }
-        match self.store.delete(row) {
-            Ok(_) => {
-                self.sweep();
-                self.history_changed();
-                Ok(())
-            }
-            Err(e) => {
-                log::error!("delete {row}: {e}");
-                Err(fail("Couldn't delete that entry"))
-            }
+    }
+
+    fn remove_history_audio(&self, row: i64, path: &Path) -> Result<(), ActionFailure> {
+        if self.dirs.owns(path) {
+            persist::gone(&RealFs, path).map_err(|e| {
+                log::warn!("history {row}: removing {}: {e}", path.display());
+                fail("Couldn't remove the recording")
+            })?;
+            self.store.clear_audio_if_matches(row, path).map_err(|e| {
+                log::warn!("history {row}: clearing audio path: {e}");
+                fail("Couldn't update history")
+            })?;
         }
+        Ok(())
+    }
+
+    fn delete(&mut self, row: i64) -> Result<(), ActionFailure> {
+        self.cancel_retry(row);
+        let failed = |e| {
+            log::error!("delete {row}: {e}");
+            fail("Couldn't delete that entry")
+        };
+        if let Some(audio) = self
+            .store
+            .get(row)
+            .map_err(failed)?
+            .and_then(|row| row.audio_path)
+        {
+            self.remove_history_audio(row, Path::new(&audio))?;
+        }
+        self.store.delete(row).map_err(failed)?;
+        self.history_changed();
+        Ok(())
     }
 
     fn clear_before(&mut self, cutoff_ms: i64) -> Result<(), ActionFailure> {
-        for (&row, job) in &self.by_row.clone() {
-            // Cancel retries of rows that are about to go.
-            if self
-                .store
-                .get(row)
-                .ok()
-                .flatten()
-                .is_some_and(|r| r.created_ms < cutoff_ms)
-                && let Some(e) = self.jobs.get(job)
-            {
-                e.cancel.store(true, Ordering::Release);
-                self.by_row.remove(&row);
-            }
+        let failed = |e| {
+            log::error!("clear history: {e}");
+            fail("Couldn't clear history")
+        };
+        for (row, audio) in self.store.audio_before(cutoff_ms).map_err(failed)? {
+            self.cancel_retry(row);
+            self.remove_history_audio(row, Path::new(&audio))?;
         }
-        match self.store.delete_before(cutoff_ms) {
-            Ok(_) => {
-                self.sweep();
-                self.history_changed();
-                Ok(())
-            }
-            Err(e) => {
-                log::error!("clear history: {e}");
-                Err(fail("Couldn't clear history"))
-            }
-        }
+        self.store.delete_before(cutoff_ms).map_err(failed)?;
+        self.history_changed();
+        Ok(())
     }
 
     /// Durable first, then live: the running settings change only once the file has them.
@@ -1848,7 +1839,8 @@ impl<R: Runtime> Core<R> {
             &RealFs,
             KEEP_FILES,
             KEEP_BYTES,
-            &self.pinned(),
+            &self.dirs,
+            |row| !self.by_row.contains_key(&row),
         );
         if r.removed > 0 || r.excess > 0 {
             log::info!("retention: {r:?}");
@@ -2387,7 +2379,7 @@ mod tests {
         h.ev(Event::Toggle); // too late: arms again, doesn't cancel
         assert!(matches!(h.core.state, State::Finishing(_)));
         h.ev(Event::Toggle); // within the window: cancels
-        // The capture hasn't reported: the dictation is parked, never renamed.
+        // The capture has not reported, so the dictation stays parked.
         assert!(matches!(h.core.state, State::Idle));
         assert!(h.core.retiring.is_some());
         h.captured(id, AudioState::Finalized);
@@ -2478,7 +2470,7 @@ mod tests {
     }
 
     #[test]
-    fn escape_during_a_batch_fallback_deletes_the_wav_when_the_request_ends() {
+    fn escape_during_a_batch_fallback_deletes_the_wav_at_once() {
         let mut h = H::new();
         let id = h.record();
         h.ev(Event::Toggle);
@@ -2493,8 +2485,8 @@ mod tests {
         assert_eq!(jobs.len(), 1);
         h.ev(Event::Cancel);
         assert!(
-            h.core.dirs.spool_path(id).exists(),
-            "batch may still be reading it"
+            !h.core.dirs.spool_path(id).exists(),
+            "cancelled batch cannot keep the file"
         );
         h.ev(Event::Batch {
             job: jobs[0],
@@ -2923,7 +2915,7 @@ mod tests {
 
     fn seed_failed(h: &mut H, with_audio: bool) -> (i64, PathBuf) {
         let id = SessionId(900);
-        let audio = h.core.dirs.failed_path(id);
+        let audio = h.core.dirs.spool_path(id);
         std::fs::write(&audio, vec![2u8; 3000]).unwrap();
         let path = audio.to_string_lossy().into_owned();
         let row = h
@@ -3006,7 +2998,7 @@ mod tests {
     }
 
     #[test]
-    fn deleting_a_row_cancels_its_retry_and_defers_the_audio() {
+    fn deleting_a_row_cancels_retry_and_removes_audio() {
         let mut h = H::new();
         let (row, audio) = seed_failed(&mut h, true);
         request(&mut h, Action::Retry(row));
@@ -3015,17 +3007,16 @@ mod tests {
         let req = request(&mut h, Action::Delete(row));
         assert_eq!(reply_for(&h, req), vec![Ok(ActionSuccess::Done)]);
         assert!(cancel.load(Ordering::Acquire));
-        assert!(audio.exists(), "the worker is still reading it");
+        assert!(!audio.exists(), "the cancelled worker cannot keep the file");
         h.ev(Event::Batch {
             job,
             result: Ok(text("too late")),
         });
-        assert!(!audio.exists(), "removed once the worker exited");
+        assert!(!audio.exists());
         assert!(
             h.core.store.get(row).unwrap().is_none(),
             "the row stays deleted"
         );
-        assert!(h.core.store.tombstones().unwrap().is_empty());
         assert!(h.core.jobs.is_empty());
     }
 
