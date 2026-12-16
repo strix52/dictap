@@ -516,6 +516,7 @@ impl Hud {
     }
 
     fn apply(&mut self, epoch: Option<u64>, cmd: Cmd) {
+        let takes_over = self.gate.takes_over(epoch);
         if !self.gate.admit(epoch, matches!(cmd, Cmd::Show { .. })) {
             return;
         }
@@ -528,7 +529,7 @@ impl Hud {
                 clear,
             } => {
                 self.appear();
-                if clear {
+                if clear || takes_over {
                     self.words.clear();
                 }
                 let mode = match tone {

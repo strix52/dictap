@@ -50,6 +50,12 @@ impl EpochGate {
         self.current
     }
 
+    /// True when `epoch` is a new owner taking the HUD. Its first `Show` must drop the last
+    /// owner's transcript, or a quick re-press shows the previous dictation's words.
+    pub fn takes_over(&self, epoch: Option<u64>) -> bool {
+        epoch.is_some_and(|e| e > self.current)
+    }
+
     /// A `Show` with a newer (or equal) epoch takes the HUD; older ones are dropped. Every
     /// other command applies only to the epoch that is on screen.
     pub fn admit(&mut self, epoch: Option<u64>, show: bool) -> bool {
@@ -103,6 +109,16 @@ mod tests {
         assert!(g.admit(Some(5), true), "same owner may change its status");
         assert!(g.admit(Some(6), true));
         assert_eq!(g.current(), 6);
+    }
+
+    #[test]
+    fn only_a_newer_epoch_takes_over() {
+        let mut g = EpochGate::default();
+        assert!(g.takes_over(Some(1)));
+        g.admit(Some(1), true);
+        assert!(!g.takes_over(Some(1)), "a status change keeps the transcript");
+        assert!(!g.takes_over(None), "unowned callers never take over");
+        assert!(g.takes_over(Some(2)), "the next dictation clears the old words");
     }
 
     #[test]
