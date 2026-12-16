@@ -1,7 +1,6 @@
-//! The core loop: the single owner of dictation state, the write DB connection, settings and
-//! the API key. Everything arrives as an `Event`; everything the core does to the outside world
-//! leaves as an `Effect` through a `Runtime`, so the whole machine can be driven in tests with a
-//! fake clock and recorded effects.
+//! The core loop: the single owner of dictation state and the API key. Everything arrives as
+//! an `Event`; everything the core does to the outside world leaves as an `Effect` through a
+//! `Runtime`, so the whole machine can be driven in tests with a fake clock and recorded effects.
 //!
 //! One dictation moves Idle → Starting → Recording → Finishing → committed. Finishing needs two
 //! independent facts before it can commit: the capture's terminal report (so the WAV is closed
@@ -28,9 +27,9 @@ use crate::win::overlay::Tone;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -96,10 +95,6 @@ pub enum Effect {
         cancel: Arc<AtomicBool>,
     },
     Paste(PasteRequest),
-    Copy {
-        request: RequestId,
-        text: String,
-    },
     Present(OwnedPresentation),
     RecordingTray(bool),
     /// true = the start chime, false = the stop chime.
@@ -183,10 +178,6 @@ impl Runtime for NativeRuntime {
             Effect::Paste(req) => self
                 .paste_tx()?
                 .send(paste::Job::Paste(req))
-                .map_err(io::Error::other),
-            Effect::Copy { request, text } => self
-                .paste_tx()?
-                .send(paste::Job::Copy { request, text })
                 .map_err(io::Error::other),
             Effect::Present(p) => {
                 crate::win::overlay::present(p);
@@ -326,6 +317,9 @@ enum Step {
     Commit,
 }
 
+// The core owns the worker slot. The UI can signal its cancellation before removing audio.
+pub(crate) type ActiveRetry = Arc<Mutex<Option<(i64, Arc<AtomicBool>)>>>;
+
 pub struct Core<R: Runtime = NativeRuntime> {
     rt: R,
     paths: Paths,
@@ -344,14 +338,12 @@ pub struct Core<R: Runtime = NativeRuntime> {
     /// The session whose Live worker is still running (at most one).
     live_slot: Option<SessionId>,
     jobs: HashMap<JobId, BatchEntry>,
-    by_row: HashMap<i64, JobId>,
+    active_retry: ActiveRetry,
     next_job: u64,
     /// Rows saved without text while a worker for that session was still running.
     late_rows: HashMap<SessionId, i64>,
     /// Discarded sessions with a capture still closing or an audio delete to retry.
     discard: HashSet<SessionId>,
-    /// Async UI requests awaiting their one reply: request → window generation.
-    pending_ui: HashMap<RequestId, u64>,
     hud_epoch: u64,
     hud_owner: Option<HudOwner>,
     paste_pending: Option<SessionId>,
@@ -453,11 +445,10 @@ impl<R: Runtime> Core<R> {
             partial: String::new(),
             live_slot: None,
             jobs: HashMap::new(),
-            by_row: HashMap::new(),
+            active_retry: ActiveRetry::default(),
             next_job: 1,
             late_rows: HashMap::new(),
             discard: HashSet::new(),
-            pending_ui: HashMap::new(),
             hud_epoch: 0,
             hud_owner: None,
             paste_pending: None,
@@ -669,6 +660,9 @@ impl<R: Runtime> Core<R> {
                 }
             }
             Event::Ui(req) => self.ui(req),
+            Event::SettingsChanged => self.reload_settings(),
+            Event::HistoryDeleted => self.history_deleted(),
+            Event::Notice { text, tone } => self.notice(&text, tone),
             Event::Capture { session, ev } => match ev {
                 CaptureEvent::Opened => self.opened(session),
                 CaptureEvent::Finished(report) => self.capture_finished(session, report),
@@ -681,17 +675,6 @@ impl<R: Runtime> Core<R> {
             Event::Live { session, outcome } => self.live_done(session, outcome),
             Event::Batch { job, result } => self.batch_done(job, result),
             Event::Pasted(p) => self.pasted(p),
-            Event::Copied { request, result } => {
-                if let Some(g) = self.pending_ui.remove(&request) {
-                    if let Err(e) = &result {
-                        self.notice(&format!("Couldn't copy — {}", e.0), Tone::Error);
-                    }
-                    if g == 0 && result.is_ok() {
-                        self.notice("Copied last transcription", Tone::Info);
-                    }
-                    self.reply(request, g, result.map(|()| ActionSuccess::Copied));
-                }
-            }
             Event::KeyTest { job, result } => self.key_tested(job, result),
             Event::Quit => self.quit(),
         }
@@ -1441,10 +1424,11 @@ impl<R: Runtime> Core<R> {
     /// Frees a batch slot exactly once, whichever way the job ended.
     fn take_job(&mut self, job: JobId) -> Option<BatchEntry> {
         let entry = self.jobs.remove(&job)?;
-        if let Purpose::Retry { row, .. } = &entry.purpose
-            && self.by_row.get(row) == Some(&job)
-        {
-            self.by_row.remove(row);
+        if matches!(entry.purpose, Purpose::Retry { .. }) {
+            *self
+                .active_retry
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = None;
         }
         Some(entry)
     }
@@ -1496,9 +1480,9 @@ impl<R: Runtime> Core<R> {
         result: Result<BatchText, GeminiError>,
         cancelled: bool,
     ) {
-        let _ = job;
         // A deleted row or a cancelled retry: the result has nowhere to go.
         if cancelled || !matches!(self.store.get(row), Ok(Some(_))) {
+            self.present(HudOwner::Retry(job), HudCommand::Done);
             return;
         }
         match result {
@@ -1554,112 +1538,33 @@ impl<R: Runtime> Core<R> {
                 }
             }
         };
-        if let Some(req) = request
-            && let Some(g) = self.pending_ui.remove(&req)
-        {
-            self.reply(req, g, reply);
+        if let Some(req) = request {
+            self.reply(req, reply);
         }
     }
 
     // ---------------------------------------------------------------- UI actions
 
-    fn reply(
-        &mut self,
-        id: RequestId,
-        window_generation: u64,
-        result: Result<ActionSuccess, ActionFailure>,
-    ) {
-        self.fx(Effect::UiResult(ActionResult {
-            id,
-            window_generation,
-            result,
-        }));
+    fn reply(&mut self, id: RequestId, result: Result<ActionSuccess, ActionFailure>) {
+        self.fx(Effect::UiResult(ActionResult { id, result }));
     }
 
-    /// Every request gets exactly one reply: now, or (Copy, TestKey) when the work finishes.
+    /// Every request gets exactly one reply: now, or (TestKey) when the check finishes.
     fn ui(&mut self, req: ActionRequest) {
-        let ActionRequest {
-            id,
-            window_generation: g,
-            action,
-        } = req;
-        if matches!(action, Action::CopyLatest) {
-            match self.store.latest_text() {
-                Ok(Some(row)) => self.ui(ActionRequest {
-                    id,
-                    window_generation: g,
-                    action: Action::Copy(row.id),
-                }),
-                _ => {
-                    self.notice("No transcription to copy yet", Tone::Info);
-                    self.reply(id, g, Err(fail("No transcription to copy yet")));
-                }
-            }
-            return;
-        }
-        // The History window has no place for these failures; the HUD says them.
-        let notify = matches!(
-            action,
-            Action::Retry(_) | Action::Delete(_) | Action::ClearBefore(_)
-        );
+        let ActionRequest { id, action } = req;
+        let notify = matches!(action, Action::Retry(_));
         let result = match action {
-            Action::CopyLatest => unreachable!("handled above"),
-            Action::Copy(row) => match self.store.get(row) {
-                Ok(Some(r)) if !r.text.is_empty() => {
-                    if self.pending_ui.len() >= 16 {
-                        self.reply(id, g, Err(fail("Another copy is pending")));
-                        return;
-                    }
-                    match self.rt.emit(Effect::Copy {
-                        request: id,
-                        text: r.text,
-                    }) {
-                        Ok(()) => {
-                            self.pending_ui.insert(id, g);
-                            return;
-                        }
-                        Err(_) => Err(fail("Couldn't copy to the clipboard")),
-                    }
-                }
-                _ => Err(fail("Nothing to copy")),
-            },
             Action::Retry(row) => self.retry(row).map(|()| ActionSuccess::Done),
-            Action::Delete(row) => self.delete(row).map(|()| ActionSuccess::Done),
-            Action::ClearBefore(cutoff) => self.clear_before(cutoff).map(|()| ActionSuccess::Done),
-            Action::SaveSettings(s) => self.save_settings(s).map(|()| ActionSuccess::SettingsSaved),
-            Action::EditDictionary { added, removed } => {
-                match self
-                    .store
-                    .edit_dictionary(&added, &removed, self.now.unix_ms)
-                {
-                    Ok(_) => Ok(ActionSuccess::DictionarySaved),
-                    Err(e) => {
-                        log::error!("dictionary: {e}");
-                        Err(fail("Couldn't save the dictionary"))
-                    }
-                }
-            }
             Action::SetApiKey(k) => self.set_key(&k),
             Action::TestKey => match self.start_key_test(Some(id)) {
-                Ok(()) => {
-                    self.pending_ui.insert(id, g);
-                    return;
-                }
+                Ok(()) => return,
                 Err(e) => Err(e),
-            },
-            Action::SetAutostart(on) => match crate::autostart::set(on) {
-                Ok(()) => Ok(ActionSuccess::Done),
-                Err(e) => {
-                    log::error!("autostart: {e}");
-                    self.notice("Couldn't change start with Windows", Tone::Error);
-                    Err(fail("Couldn't change start with Windows"))
-                }
             },
         };
         if notify && let Err(e) = &result {
             self.notice(&e.0, Tone::Error);
         }
-        self.reply(id, g, result);
+        self.reply(id, result);
     }
 
     fn retry(&mut self, row: i64) -> Result<(), ActionFailure> {
@@ -1670,7 +1575,9 @@ impl<R: Runtime> Core<R> {
         if !matches!(self.state, State::Idle) || self.retiring.is_some() {
             return Err(fail("Finish the current dictation first"));
         }
-        if self.by_row.contains_key(&row) {
+        let active_retry = self.active_retry.clone();
+        let mut active = active_retry.lock().unwrap_or_else(PoisonError::into_inner);
+        if active.as_ref().is_some_and(|(id, _)| *id == row) {
             return Err(fail("Already retrying that one"));
         }
         let audio = match self.store.get(row) {
@@ -1697,26 +1604,20 @@ impl<R: Runtime> Core<R> {
             language: self.settings.language().map(str::to_string),
             words: self.store.active_vocabulary(MAX_VOCAB).unwrap_or_default(),
             wav: audio,
-            cancel,
+            cancel: cancel.clone(),
         };
         if let Err(e) = self.rt.emit(Effect::StartBatch { job, work }) {
+            drop(active);
             log::error!("retry: {e}");
             self.take_job(job);
             return Err(fail("Couldn't start the retry"));
         }
-        self.by_row.insert(row, job);
+        *active = Some((row, cancel));
+        drop(active);
         let owner = HudOwner::Retry(job);
         self.claim(owner);
         self.show(owner, "Retrying…", Tone::Busy, None);
         Ok(())
-    }
-
-    fn cancel_retry(&mut self, row: i64) {
-        if let Some(job) = self.by_row.remove(&row)
-            && let Some(e) = self.jobs.get(&job)
-        {
-            e.cancel.store(true, Ordering::Release);
-        }
     }
 
     fn remove_history_audio(&self, row: i64, path: &Path) -> Result<(), ActionFailure> {
@@ -1733,45 +1634,27 @@ impl<R: Runtime> Core<R> {
         Ok(())
     }
 
-    fn delete(&mut self, row: i64) -> Result<(), ActionFailure> {
-        self.cancel_retry(row);
-        let failed = |e| {
-            log::error!("delete {row}: {e}");
-            fail("Couldn't delete that entry")
-        };
-        if let Some(audio) = self
-            .store
-            .get(row)
-            .map_err(failed)?
-            .and_then(|row| row.audio_path)
+    pub(crate) fn history_audio(&self) -> (Dirs, ActiveRetry) {
+        (self.dirs.clone(), self.active_retry.clone())
+    }
+
+    fn history_deleted(&mut self) {
         {
-            self.remove_history_audio(row, Path::new(&audio))?;
+            let active = self
+                .active_retry
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some((row, cancel)) = &*active
+                && matches!(self.store.get(*row), Ok(None))
+            {
+                cancel.store(true, Ordering::Release);
+            }
         }
-        self.store.delete(row).map_err(failed)?;
         self.history_changed();
-        Ok(())
     }
 
-    fn clear_before(&mut self, cutoff_ms: i64) -> Result<(), ActionFailure> {
-        let failed = |e| {
-            log::error!("clear history: {e}");
-            fail("Couldn't clear history")
-        };
-        for (row, audio) in self.store.audio_before(cutoff_ms).map_err(failed)? {
-            self.cancel_retry(row);
-            self.remove_history_audio(row, Path::new(&audio))?;
-        }
-        self.store.delete_before(cutoff_ms).map_err(failed)?;
-        self.history_changed();
-        Ok(())
-    }
-
-    /// Durable first, then live: the running settings change only once the file has them.
-    fn save_settings(&mut self, s: Settings) -> Result<(), ActionFailure> {
-        if let Err(e) = s.save(&self.paths.settings) {
-            log::error!("settings save: {e}");
-            return Err(fail("Couldn't save settings"));
-        }
+    fn reload_settings(&mut self) {
+        let s = Settings::load(&self.paths.settings);
         self.fx(Effect::SetChord(s.chord()));
         self.fx(Effect::SetAddChord(s.add_word_chord()));
         let prune = s.keep_days != self.settings.keep_days;
@@ -1779,7 +1662,6 @@ impl<R: Runtime> Core<R> {
         if prune {
             self.prune_history();
         }
-        Ok(())
     }
 
     fn set_key(&mut self, key: &str) -> Result<ActionSuccess, ActionFailure> {
@@ -1828,19 +1710,29 @@ impl<R: Runtime> Core<R> {
     fn prune_history(&mut self) {
         if self.settings.keep_days > 0 {
             let cutoff = self.now.unix_ms - i64::from(self.settings.keep_days) * 86_400_000;
-            let _ = self.clear_before(cutoff);
+            match self
+                .store
+                .delete_before(cutoff, &self.dirs, &self.active_retry)
+            {
+                Ok(()) => self.history_deleted(),
+                Err(e) => log::error!("clear history: {e:?}"),
+            }
         }
     }
 
     /// At most `KEEP_FILES` kept WAVs / `KEEP_BYTES`, oldest dropped first.
     fn enforce_retention(&mut self) {
+        let active = self
+            .active_retry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let r = persist::enforce_retention(
             &self.store,
             &RealFs,
             KEEP_FILES,
             KEEP_BYTES,
             &self.dirs,
-            |row| !self.by_row.contains_key(&row),
+            |row| active.as_ref().is_none_or(|(id, _)| *id != row),
         );
         if r.removed > 0 || r.excess > 0 {
             log::info!("retention: {r:?}");
@@ -1895,7 +1787,7 @@ mod tests {
                 Effect::StartBatch { .. } | Effect::StartKeyTest { .. } if self.fail_batch => {
                     return Err(io::Error::other("x"));
                 }
-                Effect::Paste(_) | Effect::Copy { .. } if self.fail_paste => {
+                Effect::Paste(_) if self.fail_paste => {
                     return Err(io::Error::other("x"));
                 }
                 _ => {}
@@ -2935,11 +2827,7 @@ mod tests {
 
     fn request(h: &mut H, action: Action) -> RequestId {
         let id = RequestId::next();
-        h.ev(Event::Ui(ActionRequest {
-            id,
-            window_generation: 3,
-            action,
-        }));
+        h.ev(Event::Ui(ActionRequest { id, action }));
         id
     }
 
@@ -2948,10 +2836,7 @@ mod tests {
             .results()
             .into_iter()
             .filter(|r| r.id == id)
-            .map(|r| {
-                assert_eq!(r.window_generation, 3);
-                r.result.clone()
-            })
+            .map(|r| r.result.clone())
             .collect()
     }
 
@@ -2962,7 +2847,7 @@ mod tests {
         let req = request(&mut h, Action::Retry(row));
         assert_eq!(reply_for(&h, req), vec![Ok(ActionSuccess::Done)]);
         let job = h.batch_jobs()[0];
-        assert!(h.core.by_row.contains_key(&row));
+        assert_eq!(h.core.active_retry.lock().unwrap().as_ref().unwrap().0, row);
         h.ev(Event::Batch {
             job,
             result: Ok(text("fixed")),
@@ -2971,7 +2856,7 @@ mod tests {
         assert_eq!((r.text.as_str(), r.status.as_str()), ("fixed", store::OK));
         assert!(r.audio_path.is_none());
         assert!(!audio.exists());
-        assert!(h.core.jobs.is_empty() && h.core.by_row.is_empty());
+        assert!(h.core.jobs.is_empty() && h.core.active_retry.lock().unwrap().is_none());
     }
 
     #[test]
@@ -3004,9 +2889,11 @@ mod tests {
         request(&mut h, Action::Retry(row));
         let job = h.batch_jobs()[0];
         let cancel = h.core.jobs[&job].cancel.clone();
-        let req = request(&mut h, Action::Delete(row));
-        assert_eq!(reply_for(&h, req), vec![Ok(ActionSuccess::Done)]);
+        let (dirs, retry) = h.core.history_audio();
+        let ui_store = Store::open(&h.dir.join("t.db")).unwrap();
+        crate::win::app::delete_row_from(&ui_store, &dirs, &retry, row).unwrap();
         assert!(cancel.load(Ordering::Acquire));
+        h.ev(Event::HistoryDeleted);
         assert!(!audio.exists(), "the cancelled worker cannot keep the file");
         h.ev(Event::Batch {
             job,
@@ -3071,83 +2958,31 @@ mod tests {
     }
 
     #[test]
-    fn copy_reports_success_only_after_the_clipboard_took_it() {
-        let mut h = H::new();
-        let (row, _) = seed_failed(&mut h, true);
-        h.core
-            .store
-            .apply_late_text(row, "copy me", "m", None)
-            .unwrap();
-        let req = request(&mut h, Action::Copy(row));
-        assert!(reply_for(&h, req).is_empty());
-        h.ev(Event::Copied {
-            request: req,
-            result: Err(fail("The clipboard is busy")),
-        });
-        assert_eq!(reply_for(&h, req).len(), 1);
-        assert!(reply_for(&h, req)[0].is_err());
-        let req2 = request(&mut h, Action::Copy(row));
-        h.ev(Event::Copied {
-            request: req2,
-            result: Ok(()),
-        });
-        assert_eq!(reply_for(&h, req2), vec![Ok(ActionSuccess::Copied)]);
-        // A reply for a request the core never made is ignored.
-        h.ev(Event::Copied {
-            request: RequestId::next(),
-            result: Ok(()),
-        });
-    }
-
-    #[test]
-    fn dictionary_reply_follows_the_commit() {
-        let mut h = H::new();
-        let req = request(
-            &mut h,
-            Action::EditDictionary {
-                added: vec!["Zed".into(), " ".into()],
-                removed: vec![],
-            },
-        );
-        assert_eq!(reply_for(&h, req), vec![Ok(ActionSuccess::DictionarySaved)]);
-        assert_eq!(h.core.store.dictionary().unwrap(), vec!["Zed".to_string()]);
-    }
-
-    #[test]
-    fn settings_reach_the_running_core_only_after_they_are_durable() {
-        let mut h = H::new();
-        let s = Settings {
-            sounds: false,
-            keep_days: 0,
-            ..Settings::default()
-        };
-        let req = request(&mut h, Action::SaveSettings(s));
-        assert_eq!(reply_for(&h, req), vec![Ok(ActionSuccess::SettingsSaved)]);
-        assert!(!h.core.settings.sounds);
-        assert!(!Settings::load(&h.core.paths.settings).sounds);
-
-        // A path that can't be written: reported, and the running settings stay as they were.
-        h.core.paths.settings = h.dir.join("no-such-dir").join("settings.json");
-        let before = h.fx().count(|e| matches!(e, Effect::SetChord(_)));
-        let s2 = Settings {
-            sounds: true,
-            ..Settings::default()
-        };
-        let req = request(&mut h, Action::SaveSettings(s2));
-        assert!(reply_for(&h, req)[0].is_err());
-        assert!(!h.core.settings.sounds, "unchanged");
-        assert_eq!(h.fx().count(|e| matches!(e, Effect::SetChord(_))), before);
-    }
-
-    #[test]
-    fn clear_before_removes_rows_and_audio() {
+    fn settings_changed_reloads_chords_and_prunes_when_keep_days_changes() {
         let mut h = H::new();
         let (row, audio) = seed_failed(&mut h, true);
-        let req = request(&mut h, Action::ClearBefore(i64::MAX));
-        assert_eq!(reply_for(&h, req), vec![Ok(ActionSuccess::Done)]);
+        let s = Settings {
+            hotkey: "Ctrl+Shift+Space".into(),
+            add_word_hotkey: "Ctrl+Alt+D".into(),
+            sounds: false,
+            keep_days: 7,
+            ..Settings::default()
+        };
+        s.save(&h.core.paths.settings).unwrap();
+        h.ev(Event::SettingsChanged);
+        assert_eq!(h.core.settings, s);
+        assert!(h.fx().fx.iter().any(|e| matches!(
+            e,
+            Effect::SetChord(c) if *c == Chord::parse("Ctrl+Shift+Space").unwrap()
+        )));
+        assert!(h.fx().fx.iter().any(|e| matches!(
+            e,
+            Effect::SetAddChord(Some(c)) if *c == Chord::parse("Ctrl+Alt+D").unwrap()
+        )));
         assert!(h.core.store.get(row).unwrap().is_none());
         assert!(!audio.exists());
     }
+
     #[test]
     fn key_adoption_is_durable_first_and_does_not_reread_credentials() {
         let mut h = H::new();
@@ -3161,37 +2996,6 @@ mod tests {
             h.core.key.as_ref().unwrap().as_str(),
             Some("new-synthetic-key")
         );
-    }
-    #[test]
-    fn copy_latest_skips_empty_newer_rows_and_waits_for_clipboard_success() {
-        let mut h = H::new();
-        let wanted = h
-            .core
-            .store
-            .insert(&NewRow {
-                created_ms: 1,
-                text: "last synthetic text",
-                status: store::OK,
-                ..Default::default()
-            })
-            .unwrap();
-        h.core
-            .store
-            .insert(&NewRow {
-                created_ms: 2,
-                status: store::FAILED,
-                ..Default::default()
-            })
-            .unwrap();
-        let id = request(&mut h, Action::CopyLatest);
-        assert!(reply_for(&h, id).is_empty());
-        assert!(h.fx().fx.iter().any(|e| matches!(e, Effect::Copy { request, text } if *request == id && text == "last synthetic text")));
-        assert_eq!(h.core.store.latest_text().unwrap().unwrap().id, wanted);
-        h.ev(Event::Copied {
-            request: id,
-            result: Ok(()),
-        });
-        assert_eq!(reply_for(&h, id), vec![Ok(ActionSuccess::Copied)]);
     }
 
     #[test]

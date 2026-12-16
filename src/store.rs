@@ -1,11 +1,25 @@
-//! SQLite history, dictionary and meta. The core owns the only write connection;
-//! the UI opens its own read-only one.
+//! SQLite history, dictionary and meta. WAL mode with a busy timeout lets the core, the UI
+//! thread and the CLI each open their own connection.
 
+use crate::core::ActiveRetry;
 use crate::event::SessionId;
-use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
-};
-use std::path::Path;
+use crate::persist::{self, Dirs, RealFs};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{PoisonError, atomic::Ordering};
+
+#[derive(Debug)]
+pub enum DeleteError {
+    Database(rusqlite::Error),
+    Recording { path: PathBuf, error: io::Error },
+}
+
+impl From<rusqlite::Error> for DeleteError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Database(error)
+    }
+}
 
 pub const OK: &str = "ok";
 pub const PROVISIONAL: &str = "provisional";
@@ -196,16 +210,6 @@ impl Store {
             }
             tx.commit()?;
         }
-        Ok(Store { conn })
-    }
-
-    /// Read-only connection for the UI thread.
-    pub fn open_read(path: &Path) -> rusqlite::Result<Store> {
-        let conn = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        conn.busy_timeout(std::time::Duration::from_secs(2))?;
         Ok(Store { conn })
     }
 
@@ -409,12 +413,6 @@ impl Store {
             .collect()
     }
 
-    pub fn delete(&self, id: i64) -> rusqlite::Result<()> {
-        self.conn
-            .execute("DELETE FROM transcriptions WHERE id = ?1", [id])?;
-        Ok(())
-    }
-
     /// How many rows were created before `cutoff_ms`.
     pub fn count_before(&self, cutoff_ms: i64) -> rusqlite::Result<i64> {
         self.conn.query_row(
@@ -424,21 +422,77 @@ impl Store {
         )
     }
 
-    pub fn audio_before(&self, cutoff_ms: i64) -> rusqlite::Result<Vec<(i64, String)>> {
-        self.conn
-            .prepare(
-                "SELECT id, audio_path FROM transcriptions
-                      WHERE created_ms < ?1 AND audio_path IS NOT NULL",
-            )?
-            .query_map([cutoff_ms], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect()
+    pub fn delete(&self, id: i64, dirs: &Dirs, retry: &ActiveRetry) -> Result<(), DeleteError> {
+        self.delete_matching("id = ?1", id, dirs, retry)
     }
 
-    pub fn delete_before(&self, cutoff_ms: i64) -> rusqlite::Result<()> {
-        self.conn.execute(
-            "DELETE FROM transcriptions WHERE created_ms < ?1",
-            [cutoff_ms],
+    pub fn delete_before(
+        &self,
+        cutoff_ms: i64,
+        dirs: &Dirs,
+        retry: &ActiveRetry,
+    ) -> Result<(), DeleteError> {
+        self.delete_matching("created_ms < ?1", cutoff_ms, dirs, retry)
+    }
+
+    fn delete_matching(
+        &self,
+        predicate: &str,
+        value: i64,
+        dirs: &Dirs,
+        retry: &ActiveRetry,
+    ) -> Result<(), DeleteError> {
+        // Use the same lock as Retry startup, before taking SQLite's write lock.
+        let active = retry.lock().unwrap_or_else(PoisonError::into_inner);
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let rows = tx
+            .prepare(&format!(
+                "SELECT id, audio_path, CASE WHEN source = 'dictap' THEN source_id END
+                 FROM transcriptions WHERE {predicate}"
+            ))?
+            .query_map([value], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut still_used = tx.prepare(&format!(
+            "SELECT EXISTS(SELECT 1 FROM transcriptions
+                           WHERE NOT ({predicate}) AND audio_path = ?2)"
+        ))?;
+        for (row, audio, session) in rows {
+            if let Some((retry_row, cancel)) = &*active
+                && *retry_row == row
+            {
+                cancel.store(true, Ordering::Release);
+            }
+            let mut paths: Vec<PathBuf> = audio.into_iter().map(PathBuf::from).collect();
+            // An interrupted legacy migration can leave both links for a native session.
+            if let Some(session) = session.filter(|id| *id > 0) {
+                let id = SessionId(session as u64);
+                paths.extend([dirs.spool_path(id), dirs.failed_path(id)]);
+            }
+            paths.sort_unstable();
+            paths.dedup();
+            for path in paths {
+                if dirs.owns(&path)
+                    && !still_used
+                        .query_row(params![value, path_str(&path)], |r| r.get::<_, bool>(0))?
+                {
+                    // Removing the row first would let startup recover this WAV as an orphan.
+                    persist::gone(&RealFs, &path)
+                        .map_err(|error| DeleteError::Recording { path, error })?;
+                }
+            }
+        }
+        drop(still_used);
+        tx.execute(
+            &format!("DELETE FROM transcriptions WHERE {predicate}"),
+            [value],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -663,6 +717,13 @@ pub mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     /// A fresh store in its own temp directory (returned so callers can put files beside it).
+    pub fn audio_dirs(dir: &Path) -> Dirs {
+        Dirs {
+            spool: dir.join("spool"),
+            failed: dir.join("failed"),
+        }
+    }
+
     pub fn temp_store() -> (Store, PathBuf) {
         static N: AtomicU32 = AtomicU32::new(0);
         let dir = std::env::temp_dir().join(format!(
@@ -715,9 +776,10 @@ pub mod tests {
             Some("attempted")
         );
         assert_eq!(s.kept_audio().unwrap(), vec![(f, "x.wav".to_string())]);
-        s.delete(a).unwrap();
+        s.delete(a, &audio_dirs(&dir), &ActiveRetry::default())
+            .unwrap();
         assert!(s.get(a).unwrap().is_none());
-        let reader = Store::open_read(&dir.join("t.db")).unwrap();
+        let reader = Store::open(&dir.join("t.db")).unwrap();
         assert_eq!(reader.search("", 10).unwrap().len(), 2);
     }
 
@@ -991,7 +1053,7 @@ b"
 
     #[test]
     fn delete_before_leaves_newer_rows() {
-        let (s, _) = temp_store();
+        let (s, dir) = temp_store();
         let id = s
             .insert(&NewRow {
                 audio_path: Some("spool/5.wav"),
@@ -1000,15 +1062,15 @@ b"
             })
             .unwrap();
         let newer = s.insert(&new("newer", 100)).unwrap();
-        assert_eq!(s.audio_before(50).unwrap(), [(id, "spool/5.wav".into())]);
-        s.delete_before(50).unwrap();
+        s.delete_before(50, &audio_dirs(&dir), &ActiveRetry::default())
+            .unwrap();
         assert!(s.get(id).unwrap().is_none());
         assert!(s.get(newer).unwrap().is_some());
     }
 
     #[test]
     fn retry_applies_only_to_the_audio_it_read() {
-        let (s, _) = temp_store();
+        let (s, dir) = temp_store();
         let wav = Path::new("failed/7.wav");
         let id = s
             .insert(&NewRow {
@@ -1031,7 +1093,8 @@ b"
         );
         assert!(s.clear_audio_if_matches(id, wav).unwrap());
         assert!(!s.apply_retry(id, wav, "again", "m").unwrap());
-        s.delete(id).unwrap();
+        s.delete(id, &audio_dirs(&dir), &ActiveRetry::default())
+            .unwrap();
         assert!(
             !s.apply_retry(id, wav, "late", "m").unwrap(),
             "no resurrection"

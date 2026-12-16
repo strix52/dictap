@@ -9,25 +9,25 @@
 //! The window carries WS_EX_DLGMODALFRAME: tiling managers such as komorebi leave those alone,
 //! so it always opens as an ordinary floating window.
 //!
-//! Reads history through its own read-only connection; every change goes to core as an
-//! `ActionRequest` and is answered by exactly one `ActionResult`. Nothing is assumed to have
-//! worked: settings, dictionary, autostart and "Copied" change on screen only once the core
-//! says so, and a failed reply puts the on-screen value back from the durable source.
-//! Requests carry the window's generation, so a reply for a window that has since closed (and
-//! been reopened) is drained and dropped rather than applied to the new one.
+//! Opens its own write connection to the SQLite database (WAL + busy_timeout) and writes
+//! settings, dictionary edits, history deletes, autostart and clipboard copies directly, then
+//! notifies the core when it needs to reload settings or reconcile retries. Only actions that
+//! depend on core state or worker slots (Retry, SetApiKey, TestKey) use request/reply.
 
 use super::ui;
+use crate::core::ActiveRetry;
 use crate::event::{
     Action, ActionFailure, ActionRequest, ActionResult, ActionSuccess, Event, RequestId,
 };
 use crate::gemini::protocol::MAX_VOCAB;
 use crate::hotkey::Chord;
+use crate::persist::Dirs;
 use crate::settings::Settings;
-use crate::store::{self, Row, Store};
+use crate::store::{self, DeleteError, Row, Store};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -80,104 +80,22 @@ const WM_APP_COMMIT: u32 = WM_APP + 11;
 /// Posted (from the core thread) when an `ActionResult` is waiting in `RESULTS`.
 const WM_APP_RESULT: u32 = WM_APP + 12;
 
-/// Requests the window may have unanswered at once; more are refused (and reverted) locally.
-const MAX_PENDING: usize = 16;
-/// Replies parked for the UI thread. Pending is capped lower, so only stale generations can
-/// ever fill it; the oldest are dropped first.
-const RESULT_QUEUE: usize = 32;
+/// Replies parked for the UI thread (Retry, SetApiKey, TestKey).
+const MAX_RESULTS: usize = 32;
+static RESULTS: Mutex<VecDeque<ActionResult>> = Mutex::new(VecDeque::new());
 
-/// Incremented every time the window is created.
-static GENERATION: AtomicU64 = AtomicU64::new(0);
-struct Replies {
-    reserved: Vec<(RequestId, u64)>,
-    queued: VecDeque<ActionResult>,
-}
-impl Replies {
-    fn reserve(&mut self, id: RequestId, generation: u64) -> bool {
-        if self.reserved.len() >= MAX_PENDING {
-            return false;
-        }
-        self.reserved.push((id, generation));
-        true
-    }
-    fn enqueue(&mut self, result: ActionResult) -> bool {
-        if !self
-            .reserved
-            .contains(&(result.id, result.window_generation))
-            || self.queued.iter().any(|r| r.id == result.id)
-        {
-            return false;
-        }
-        self.queued.push_back(result);
-        debug_assert!(self.queued.len() <= RESULT_QUEUE);
-        true
-    }
-    fn release(&mut self, id: RequestId) {
-        self.reserved.retain(|&(r, _)| r != id);
-    }
-    fn clear(&mut self) {
-        self.reserved.clear();
-        self.queued.clear();
-    }
-}
-static RESULTS: Mutex<Replies> = Mutex::new(Replies {
-    reserved: Vec::new(),
-    queued: VecDeque::new(),
-});
-
-/// What a pending request was for, so its reply can be applied or its optimism undone.
+/// What a pending core request is for, so its reply updates the right UI state.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pending {
-    Copy(i64),
-    Settings,
-    Dictionary,
-    Autostart,
+    Retry,
     Key,
     TestKey,
-    Other,
-}
-
-struct PendingRequest {
-    kind: Pending,
-    draft: Option<String>,
-}
-
-fn same_kind(a: Pending, b: Pending) -> bool {
-    std::mem::discriminant(&a) == std::mem::discriminant(&b)
-}
-
-fn draft(kind: Pending, edits: Edits) -> Option<String> {
-    match kind {
-        Pending::Settings => Some(format!(
-            "{}\0{}\0{}",
-            ui::get_text(edits.hotkey),
-            ui::get_text(edits.add_word),
-            ui::get_text(edits.language)
-        )),
-        Pending::Dictionary => Some(ui::get_text(edits.words)),
-        Pending::Key => Some(ui::get_text(edits.key)),
-        _ => None,
-    }
-}
-
-fn request_draft(a: &App, kind: Pending) -> Option<String> {
-    let field = draft(kind, a.edits);
-    if kind == Pending::Settings {
-        Some(format!(
-            "{}\0{}",
-            serde_json::to_string(&a.settings).unwrap_or_default(),
-            field.unwrap_or_default()
-        ))
-    } else {
-        field
-    }
 }
 
 const SEARCH_TIMER: usize = 1;
 const COPIED_TIMER: usize = 2;
 const ARM_TIMER: usize = 3;
 const NOTE_TIMER: usize = 4;
-const RESULT_TIMER: usize = 5;
 const LIMIT: usize = 5000;
 
 const ID_SEARCH: usize = 100;
@@ -237,7 +155,14 @@ const G_SEARCH: char = '\u{E721}';
 const G_RETRY: char = '\u{E72C}';
 const G_CHECK: char = '\u{E73E}';
 
-static PATHS: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
+struct AppPaths {
+    settings: PathBuf,
+    db: PathBuf,
+    dirs: Dirs,
+    retry: ActiveRetry,
+}
+
+static PATHS: OnceLock<AppPaths> = OnceLock::new();
 static HWND_: AtomicIsize = AtomicIsize::new(0);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -697,8 +622,9 @@ struct App {
     add_word_error: Option<&'static str>,
     /// A message about the key and whether it is good news.
     key_note: Option<(String, bool)>,
-    generation: u64,
-    pending: HashMap<RequestId, PendingRequest>,
+    /// True if the user edited the key field since the last Save request was sent.
+    key_edited: bool,
+    pending: HashMap<RequestId, Pending>,
     action_note: Option<String>,
     set_view: R,
     set_h: f32,
@@ -724,46 +650,26 @@ fn hwnd() -> Option<HWND> {
     (h != 0).then_some(HWND(h as *mut _))
 }
 
-/// Sends `action` to the core and remembers what it was for. Returns false if it could not be
-/// sent (too many unanswered requests, or the core is gone); the caller then undoes any
-/// optimistic change.
+/// Sends `action` to the core and records its `RequestId`. Returns false if an action of the
+/// same kind is already in flight or the core is gone.
 fn request(action: Action, kind: Pending) -> bool {
-    let Some(Some((id, window_generation))) = with(|a| {
-        if a.pending.len() >= MAX_PENDING || a.pending.values().any(|p| same_kind(p.kind, kind)) {
+    let Some(id) = with(|a| {
+        if a.pending.values().any(|&p| p == kind) {
             return None;
         }
         let id = RequestId::next();
-        if !RESULTS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .reserve(id, a.generation)
-        {
-            return None;
+        if kind == Pending::Key {
+            a.key_edited = false;
         }
-        a.pending.insert(
-            id,
-            PendingRequest {
-                kind,
-                draft: request_draft(a, kind),
-            },
-        );
-        Some((id, a.generation))
-    }) else {
+        a.pending.insert(id, kind);
+        Some(id)
+    })
+    .flatten() else {
         return false;
     };
-    let sent = super::ipc::try_send(Event::Ui(ActionRequest {
-        id,
-        window_generation,
-        action,
-    }));
+    let sent = super::ipc::try_send(Event::Ui(ActionRequest { id, action }));
     if !sent {
         with(|a| a.pending.remove(&id));
-        RESULTS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .release(id);
-    } else {
-        start_timer(RESULT_TIMER, 200);
     }
     sent
 }
@@ -773,23 +679,21 @@ pub fn reply(result: ActionResult) {
     let Some(h) = hwnd() else { return };
     {
         let mut q = RESULTS.lock().unwrap_or_else(PoisonError::into_inner);
-        if !q.enqueue(result) {
-            return;
+        if q.len() >= MAX_RESULTS {
+            q.pop_front();
         }
+        q.push_back(result);
     }
     // SAFETY: a stale handle just fails; create() clears the queue for the next window.
     let _ = unsafe { PostMessageW(Some(h), WM_APP_RESULT, WPARAM(0), LPARAM(0)) };
 }
 
 fn drain_results() {
-    let batch: Vec<ActionResult> = {
-        let mut replies = RESULTS.lock().unwrap_or_else(PoisonError::into_inner);
-        let batch: Vec<_> = replies.queued.drain(..).collect();
-        for r in &batch {
-            replies.release(r.id);
-        }
-        batch
-    };
+    let batch: Vec<ActionResult> = RESULTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .drain(..)
+        .collect();
     for r in batch {
         apply_result(r);
     }
@@ -801,80 +705,36 @@ fn set_key_note(text: impl Into<String>, good: bool) {
     start_timer(NOTE_TIMER, 5000);
 }
 
+fn set_action_note(text: impl Into<String>) {
+    with(|a| a.action_note = Some(text.into()));
+    start_timer(NOTE_TIMER, 5000);
+}
+
 fn apply_result(r: ActionResult) {
-    let Some(Some(kind)) = with(|a| {
-        (a.generation == r.window_generation)
-            .then(|| a.pending.remove(&r.id))
-            .flatten()
-    }) else {
+    let Some(kind) = with(|a| a.pending.remove(&r.id)).flatten() else {
         return;
     };
-    let unchanged = with(|a| request_draft(a, kind.kind) == kind.draft).unwrap_or(false);
-    let failed = r.result.is_err();
     if let Err(ActionFailure(why)) = &r.result {
-        with(|a| a.action_note = Some(why.clone()));
-        start_timer(NOTE_TIMER, 5000);
+        set_action_note(why.clone());
     }
-    match (kind.kind, r.result) {
-        (Pending::Copy(row), Ok(_)) => {
-            with(|a| {
-                if a.sel
-                    .and_then(|s| a.rows.get(s))
-                    .is_some_and(|r| r.id == row)
-                {
-                    a.copied = true;
-                }
-            });
-            start_timer(COPIED_TIMER, 1400);
-        }
-        (Pending::Settings, Err(_)) if unchanged => revert(Pending::Settings),
-        (Pending::Dictionary, Err(_)) if unchanged => revert(Pending::Dictionary),
-        (Pending::Dictionary, Ok(_)) if unchanged => reload_dictionary(),
-        (Pending::Autostart, Err(_)) => revert(Pending::Autostart),
-        (Pending::Key, Ok(ActionSuccess::KeySaved { test_started: true })) => {
-            if unchanged && let Some(edit) = with(|a| a.edits.key) {
+    match (kind, r.result) {
+        (Pending::Key, Ok(ActionSuccess::KeySaved { test_started })) => {
+            if let Some(edit) = with(|a| (!a.key_edited).then_some(a.edits.key)).flatten() {
                 ui::set_text(edit, "");
             }
-            set_key_note("Saved — checking it with Gemini…", true);
-        }
-        (Pending::Key, Ok(_)) => {
-            if unchanged && let Some(edit) = with(|a| a.edits.key) {
-                ui::set_text(edit, "");
-            }
-            set_key_note("Saved — not checked yet", true);
+            set_key_note(
+                if test_started {
+                    "Saved — checking it with Gemini…"
+                } else {
+                    "Saved — not checked yet"
+                },
+                true,
+            );
         }
         (Pending::Key, Err(ActionFailure(why))) => set_key_note(why, false),
         (Pending::TestKey, Ok(_)) => set_key_note("Gemini key works", true),
         (Pending::TestKey, Err(ActionFailure(why))) => set_key_note(why, false),
         _ => {}
-    }
-    // Changes made while a save was pending are coalesced after its acknowledgment.
-    if !unchanged {
-        match kind.kind {
-            Pending::Settings => {
-                if let Some(newer) = with(|a| {
-                    let mut newer = a.settings.clone();
-                    if let Some(c) = Chord::parse(&ui::get_text(a.edits.hotkey)) {
-                        newer.hotkey = c.to_string();
-                    }
-                    if let Ok(add) = parse_add_word(&ui::get_text(a.edits.add_word), &newer) {
-                        newer.add_word_hotkey = add;
-                    }
-                    newer.language = ui::get_text(a.edits.language).trim().to_string();
-                    a.settings = newer.clone();
-                    newer
-                }) {
-                    request(Action::SaveSettings(newer), Pending::Settings);
-                }
-            }
-            Pending::Dictionary => {
-                if failed && let Some(stored) = stored_words() {
-                    with(|a| a.words = stored);
-                }
-                commit(ID_WORDS);
-            }
-            _ => {}
-        }
     }
 }
 
@@ -895,17 +755,22 @@ fn reload_dictionary() {
     ui::set_text(edit, &words.join("\r\n"));
 }
 
-/// From the ipc thread: the dictionary was changed elsewhere (the CLI). Refreshes the page
-/// unless it holds unsaved edits or a save in flight, which merge on their own.
+/// From the ipc thread: the dictionary was changed elsewhere (the CLI or add-word hotkey).
+/// Refreshes the page unless it holds unsaved edits.
 pub fn dictionary_changed() {
     let idle = with(|a| {
         let (_, added, removed) = dictionary_edit(&a.words, &ui::get_text(a.edits.words));
-        added.is_empty()
-            && removed.is_empty()
-            && !a.pending.values().any(|p| p.kind == Pending::Dictionary)
+        added.is_empty() && removed.is_empty()
     });
     if idle == Some(true) {
         reload_dictionary();
+        refresh();
+    }
+}
+
+/// From the ipc thread: autostart was toggled from the tray menu.
+pub fn autostart_changed() {
+    if with(|a| a.autostart = crate::autostart::enabled()).is_some() {
         refresh();
     }
 }
@@ -926,38 +791,141 @@ fn dictionary_edit(loaded: &[String], text: &str) -> (Vec<String>, Vec<String>, 
     (now, added, removed)
 }
 
-/// Puts a field back to what is actually stored, after a refused or failed change.
-fn revert(kind: Pending) {
-    match kind {
-        Pending::Settings => {
-            let Some(Some(path)) = with(|_| PATHS.get().map(|p| p.0.clone())) else {
-                return;
-            };
-            let s = Settings::load(&path);
-            let Some(edits) = with(|a| {
-                a.settings = s.clone();
-                a.hotkey_error = false;
-                a.add_word_error = None;
-                a.edits
-            }) else {
-                return;
-            };
-            ui::set_text(edits.hotkey, &s.hotkey);
-            ui::set_text(edits.add_word, &s.add_word_hotkey);
-            ui::set_text(edits.language, &s.language);
-        }
-        Pending::Dictionary => reload_dictionary(),
-        Pending::Autostart => {
-            with(|a| a.autostart = crate::autostart::enabled());
-        }
-        _ => {}
+/// Validates and atomically saves `next` to `path` if it differs from `current`.
+/// Returns `Ok(true)` when written, `Ok(false)` when unchanged.
+fn save_settings_to(
+    path: &Path,
+    current: &Settings,
+    next: &Settings,
+) -> Result<bool, &'static str> {
+    if next == current {
+        return Ok(false);
     }
-    refresh();
+    if Chord::parse(&next.hotkey).is_none() {
+        return Err("Not a shortcut dictap understands — try Ctrl+Win or Ctrl+Alt+Space");
+    }
+    if next.add_word_hotkey != current.add_word_hotkey {
+        parse_add_word(&next.add_word_hotkey, next)?;
+    }
+    if let Err(e) = next.save(path) {
+        log::error!("settings save: {e}");
+        return Err("Couldn't save settings");
+    }
+    Ok(true)
+}
+
+/// Writes edits from the Dictionary text box directly to `store` and returns the canonical
+/// alphabetical list, or `Ok(None)` when nothing changed.
+fn save_dictionary_to(
+    store: &Store,
+    loaded: &[String],
+    text: &str,
+    now_ms: i64,
+) -> Result<Option<Vec<String>>, &'static str> {
+    let (_, added, removed) = dictionary_edit(loaded, text);
+    if added.is_empty() && removed.is_empty() {
+        return Ok(None);
+    }
+    if let Err(e) = store.edit_dictionary(&added, &removed, now_ms) {
+        log::error!("dictionary: {e}");
+        return Err("Couldn't save the dictionary");
+    }
+    store.dictionary().map(Some).map_err(|e| {
+        log::error!("dictionary read: {e}");
+        "Couldn't save the dictionary"
+    })
+}
+
+fn delete_error(
+    error: DeleteError,
+    operation: &str,
+    database_message: &'static str,
+) -> &'static str {
+    match error {
+        DeleteError::Database(error) => {
+            log::error!("{operation}: {error}");
+            database_message
+        }
+        DeleteError::Recording { path, error } => {
+            log::warn!("{operation}: removing {}: {error}", path.display());
+            "Couldn't remove the recording"
+        }
+    }
+}
+
+pub(crate) fn delete_row_from(
+    store: &Store,
+    dirs: &Dirs,
+    retry: &ActiveRetry,
+    id: i64,
+) -> Result<(), &'static str> {
+    store
+        .delete(id, dirs, retry)
+        .map_err(|error| delete_error(error, "delete history entry", "Couldn't delete that entry"))
+}
+
+fn clear_before_from(
+    store: &Store,
+    dirs: &Dirs,
+    retry: &ActiveRetry,
+    cutoff_ms: i64,
+) -> Result<(), &'static str> {
+    store
+        .delete_before(cutoff_ms, dirs, retry)
+        .map_err(|error| delete_error(error, "clear history", "Couldn't clear history"))
+}
+
+fn latest_text_from(store: &Store) -> Option<String> {
+    store.latest_text().ok().flatten().map(|r| r.text)
+}
+
+fn copy_error(e: super::clipboard::ClipboardError) -> &'static str {
+    match e {
+        super::clipboard::ClipboardError::Busy => "The clipboard is busy",
+        _ => "Couldn't copy to the clipboard",
+    }
+}
+
+/// From the ipc thread (tray menu): copies the most recent non-empty dictation directly and
+/// asks the core to show the result on the HUD.
+pub fn copy_latest(owner: HWND) {
+    let text = match with(|a| a.store.as_ref().map(latest_text_from)).flatten() {
+        Some(found) => found,
+        None => PATHS
+            .get()
+            .and_then(|paths| Store::open(&paths.db).ok())
+            .and_then(|s| latest_text_from(&s)),
+    };
+    let (text, tone) = match text {
+        Some(body) => match super::clipboard::copy_text(owner, &body, false) {
+            Ok(()) => (
+                "Copied last transcription".into(),
+                super::overlay::Tone::Info,
+            ),
+            Err(e) => {
+                log::warn!("copy: {e:?}");
+                (
+                    format!("Couldn't copy — {}", copy_error(e)),
+                    super::overlay::Tone::Error,
+                )
+            }
+        },
+        None => (
+            "No transcription to copy yet".into(),
+            super::overlay::Tone::Info,
+        ),
+    };
+    let _ = super::ipc::try_send(Event::Notice { text, tone });
 }
 
 /// Settings file and database paths.
-pub fn init(settings: PathBuf, db: PathBuf) {
-    let _ = PATHS.set((settings, db));
+pub fn init(settings: PathBuf, db: PathBuf, dirs: Dirs, retry: ActiveRetry) {
+    let _ = PATHS.set(AppPaths {
+        settings,
+        db,
+        dirs,
+        retry,
+    });
 }
 
 /// From any thread: refresh the history if the window is open.
@@ -1196,7 +1164,12 @@ fn drawn_icon(n: i32) -> HICON {
 }
 
 fn create(page: Page) -> windows::core::Result<()> {
-    let Some((settings_path, db)) = PATHS.get() else {
+    let Some(AppPaths {
+        settings: settings_path,
+        db,
+        ..
+    }) = PATHS.get()
+    else {
         return Ok(());
     };
     dark_mode();
@@ -1296,8 +1269,16 @@ fn create(page: Page) -> windows::core::Result<()> {
         let _ = unsafe { ShowWindow(h, SW_HIDE) };
         h
     };
-    let words = crate::store::Store::open_read(db)
-        .and_then(|s| s.dictionary())
+    let store = match Store::open(db) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            log::error!("history database: {e}");
+            None
+        }
+    };
+    let words = store
+        .as_ref()
+        .and_then(|s| s.dictionary().ok())
         .unwrap_or_default();
     let edits = Edits {
         search: mk("", single, ID_SEARCH, "Search"),
@@ -1340,15 +1321,6 @@ fn create(page: Page) -> windows::core::Result<()> {
     ui::send(hwnd, WM_SETICON, ICON_BIG as usize, icons[0].0 as isize);
     ui::send(hwnd, WM_SETICON, ICON_SMALL as usize, icons[1].0 as isize);
 
-    let store = match Store::open_read(db) {
-        Ok(s) => Some(s),
-        Err(e) => {
-            log::error!("history read connection: {e}");
-            None
-        }
-    };
-    // A new window is a new generation: replies still in flight for the old one are dropped.
-    let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
     RESULTS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -1392,7 +1364,7 @@ fn create(page: Page) -> windows::core::Result<()> {
             hotkey_error: false,
             add_word_error: None,
             key_note: None,
-            generation,
+            key_edited: false,
             pending: HashMap::new(),
             action_note: None,
             set_view: R::default(),
@@ -1538,17 +1510,26 @@ fn start_timer(id: usize, ms: u32) {
 }
 
 fn copy() {
-    let Some(id) = with(|a| {
+    let Some((hwnd, text)) = with(|a| {
         a.sel
             .and_then(|i| a.rows.get(i))
             .filter(|r| !r.text.is_empty())
-            .map(|r| r.id)
+            .map(|r| (a.hwnd, r.text.clone()))
     })
     .flatten() else {
         return;
     };
-    // "Copied" appears only when the clipboard worker reports success.
-    request(Action::Copy(id), Pending::Copy(id));
+    match super::clipboard::copy_text(hwnd, &text, false) {
+        Ok(()) => {
+            with(|a| a.copied = true);
+            start_timer(COPIED_TIMER, 1400);
+        }
+        Err(e) => {
+            log::warn!("copy: {e:?}");
+            set_action_note(copy_error(e));
+        }
+    }
+    refresh();
 }
 
 fn delete() {
@@ -1561,12 +1542,33 @@ fn delete() {
     .flatten() else {
         return;
     };
-    if now {
-        request(Action::Delete(id), Pending::Other);
-    } else {
+    if !now {
         start_timer(ARM_TIMER, 3000);
+        refresh();
+        return;
     }
-    refresh();
+    let res = PATHS.get().and_then(|paths| {
+        with(|a| {
+            a.store
+                .as_ref()
+                .map(|s| delete_row_from(s, &paths.dirs, &paths.retry, id))
+        })
+        .flatten()
+    });
+    match res {
+        Some(Ok(())) => {
+            let _ = super::ipc::try_send(Event::HistoryDeleted);
+            reload(false);
+        }
+        Some(Err(why)) => {
+            set_action_note(why);
+            refresh();
+        }
+        None => {
+            set_action_note("Couldn't delete that entry");
+            refresh();
+        }
+    }
 }
 
 fn clear_menu() {
@@ -1631,19 +1633,36 @@ fn clear_menu() {
 }
 
 fn save_settings(f: impl FnOnce(&mut Settings)) {
-    let changed = with(|a| {
+    let Some(AppPaths { settings: path, .. }) = PATHS.get() else {
+        return;
+    };
+    let Some((current, next)) = with(|a| {
         let mut s = a.settings.clone();
         f(&mut s);
-        (s != a.settings).then(|| {
-            a.settings = s.clone();
-            s
-        })
-    })
-    .flatten();
-    if let Some(s) = changed
-        && !request(Action::SaveSettings(s), Pending::Settings)
-    {
-        with(|a| a.action_note = Some("Save pending — newer edits will follow".into()));
+        (a.settings.clone(), s)
+    }) else {
+        return;
+    };
+    match save_settings_to(path, &current, &next) {
+        Ok(true) => {
+            with(|a| a.settings = next);
+            let _ = super::ipc::try_send(Event::SettingsChanged);
+        }
+        Ok(false) => {}
+        Err(why) => {
+            set_action_note(why);
+            if let Some((edits, keep_hotkey, keep_add)) =
+                with(|a| (a.edits, a.hotkey_error, a.add_word_error.is_some()))
+            {
+                if !keep_hotkey {
+                    ui::set_text(edits.hotkey, &current.hotkey);
+                }
+                if !keep_add {
+                    ui::set_text(edits.add_word, &current.add_word_hotkey);
+                }
+                ui::set_text(edits.language, &current.language);
+            }
+        }
     }
     refresh();
 }
@@ -1727,22 +1746,28 @@ fn commit(id: usize) {
         }
         ID_WORDS => {
             let text = ui::get_text(edits.words);
-            let Some(loaded) = with(|a| a.words.clone()) else {
-                return;
-            };
-            let (words, added, removed) = dictionary_edit(&loaded, &text);
-            if added.is_empty() && removed.is_empty() {
-                return;
-            }
-            // The loaded list moves on only once the edit is on its way, so an edit that has
-            // to wait is still measured against what was last sent.
-            if request(
-                Action::EditDictionary { added, removed },
-                Pending::Dictionary,
-            ) {
-                with(|a| a.words = words);
-            } else {
-                with(|a| a.action_note = Some("Save pending — newer edits will follow".into()));
+            let res = with(|a| {
+                a.store
+                    .as_ref()
+                    .map(|s| save_dictionary_to(s, &a.words, &text, now_ms()))
+            })
+            .flatten();
+            match res {
+                Some(Ok(Some(words))) => {
+                    with(|a| a.words = words.clone());
+                    ui::set_text(edits.words, &words.join("\r\n"));
+                    refresh();
+                }
+                Some(Ok(None)) => {}
+                Some(Err(why)) => {
+                    set_action_note(why);
+                    reload_dictionary();
+                    refresh();
+                }
+                None => {
+                    set_action_note("Couldn't save the dictionary");
+                    refresh();
+                }
             }
         }
         _ => {}
@@ -1761,7 +1786,7 @@ fn click(hit: Hit) {
                     .filter(|r| r.audio_path.is_some())
                     .map(|r| r.id)
             }) {
-                request(Action::Retry(id), Pending::Other);
+                request(Action::Retry(id), Pending::Retry);
             }
         }
         Hit::ClearMenu => clear_menu(),
@@ -1769,7 +1794,23 @@ fn click(hit: Hit) {
             if let Some(Some(c)) = with(|a| a.clear.take())
                 && c.count > 0
             {
-                request(Action::ClearBefore(c.cutoff), Pending::Other);
+                let res = PATHS.get().and_then(|paths| {
+                    with(|a| {
+                        a.store
+                            .as_ref()
+                            .map(|s| clear_before_from(s, &paths.dirs, &paths.retry, c.cutoff))
+                    })
+                    .flatten()
+                });
+                match res {
+                    Some(Ok(())) => {
+                        let _ = super::ipc::try_send(Event::HistoryDeleted);
+                        reload(false);
+                        return;
+                    }
+                    Some(Err(why)) => set_action_note(why),
+                    None => set_action_note("Couldn't clear history"),
+                }
             }
             refresh();
         }
@@ -1780,12 +1821,18 @@ fn click(hit: Hit) {
         Hit::Sounds => save_settings(|s| s.sounds = !s.sounds),
         Hit::Keep(d) => save_settings(|s| s.keep_days = d),
         Hit::Autostart => {
-            if let Some(on) = with(|a| {
-                a.autostart = !a.autostart;
-                a.autostart
-            }) && !request(Action::SetAutostart(on), Pending::Autostart)
-            {
-                revert(Pending::Autostart);
+            let Some(on) = with(|a| !a.autostart) else {
+                return;
+            };
+            match crate::autostart::set(on) {
+                Ok(()) => {
+                    with(|a| a.autostart = on);
+                }
+                Err(e) => {
+                    log::error!("autostart: {e}");
+                    with(|a| a.autostart = crate::autostart::enabled());
+                    set_action_note("Couldn't change start with Windows");
+                }
             }
             refresh();
         }
@@ -3061,6 +3108,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let code = (wparam.0 >> 16) as u32;
             match code {
                 EN_CHANGE if id == ID_SEARCH => start_timer(SEARCH_TIMER, 150),
+                EN_CHANGE if id == ID_KEY => {
+                    with(|a| a.key_edited = true);
+                }
                 EN_SETFOCUS => invalidate(),
                 EN_KILLFOCUS => {
                     invalidate();
@@ -3078,12 +3128,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // SAFETY: our own timer.
             let _ = unsafe { KillTimer(Some(hwnd), wparam.0) };
             match wparam.0 {
-                RESULT_TIMER => {
-                    drain_results();
-                    if with(|a| !a.pending.is_empty()) == Some(true) {
-                        start_timer(RESULT_TIMER, 200);
-                    }
-                }
                 SEARCH_TIMER => reload(true),
                 COPIED_TIMER => {
                     with(|a| a.copied = false);
@@ -3273,48 +3317,277 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 }
 
 #[cfg(test)]
-mod request_tests {
+mod direct_write_tests {
     use super::*;
-    fn queue() -> Replies {
-        Replies {
-            reserved: Vec::new(),
-            queued: VecDeque::new(),
-        }
+    use crate::store::{self, NewRow};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "dictap-app-{tag}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
-    fn reply_for(id: RequestId, generation: u64) -> ActionResult {
-        ActionResult {
-            id,
-            window_generation: generation,
-            result: Ok(ActionSuccess::Copied),
-        }
-    }
+
     #[test]
-    fn replies_reserve_capacity_and_reject_duplicates_or_stale_windows() {
-        let mut q = queue();
-        let ids: Vec<_> = (0..MAX_PENDING).map(|_| RequestId::next()).collect();
-        for &id in &ids {
-            assert!(q.reserve(id, 1));
-        }
-        assert!(!q.reserve(RequestId::next(), 1));
-        for &id in &ids {
-            assert!(q.enqueue(reply_for(id, 1)));
-        }
-        assert!(!q.enqueue(reply_for(ids[0], 1)));
-        assert_eq!(q.queued.len(), MAX_PENDING);
-        q.clear();
-        let newer = RequestId::next();
-        assert!(q.reserve(newer, 2));
-        assert!(!q.enqueue(reply_for(ids[0], 1)));
-        assert!(q.enqueue(reply_for(newer, 2)));
-        q.queued.clear();
-        q.release(newer);
-        assert!(q.reserved.is_empty());
+    fn save_settings_validates_hotkeys_and_writes_atomically() {
+        let dir = temp_dir("settings");
+        let path = dir.join("settings.json");
+        let current = Settings::default();
+
+        // No change writes nothing.
+        assert_eq!(save_settings_to(&path, &current, &current), Ok(false));
+        assert!(!path.exists());
+
+        // Invalid dictation hotkey is refused with the existing error text.
+        let bad = Settings {
+            hotkey: "nonsense".into(),
+            ..current.clone()
+        };
+        assert_eq!(
+            save_settings_to(&path, &current, &bad),
+            Err("Not a shortcut dictap understands — try Ctrl+Win or Ctrl+Alt+Space")
+        );
+        assert!(!path.exists());
+
+        // Modifier-only add-word hotkey is refused before writing.
+        let bad_add = Settings {
+            add_word_hotkey: "Ctrl+Win".into(),
+            ..current.clone()
+        };
+        assert_eq!(
+            save_settings_to(&path, &current, &bad_add),
+            Err("Add a key to the modifiers, such as Ctrl+Alt+D")
+        );
+        assert!(!path.exists());
+
+        // Add-word hotkey clashing with the dictation hotkey is refused.
+        let base_key = Settings {
+            hotkey: "Ctrl+Alt+D".into(),
+            ..current.clone()
+        };
+        let clash = Settings {
+            add_word_hotkey: "Alt+Ctrl+D".into(),
+            ..base_key.clone()
+        };
+        assert_eq!(
+            save_settings_to(&path, &base_key, &clash),
+            Err("That's already the dictation shortcut")
+        );
+        assert!(!path.exists());
+
+        // Valid change saves atomically and leaves no temp file.
+        let valid = Settings {
+            hotkey: "Ctrl+Shift+Space".into(),
+            add_word_hotkey: "Ctrl+Alt+D".into(),
+            language: "en-GB".into(),
+            sounds: false,
+            keep_days: 30,
+        };
+        assert_eq!(save_settings_to(&path, &current, &valid), Ok(true));
+        assert_eq!(Settings::load(&path), valid);
+        assert!(!path.with_extension("json.tmp").exists());
+
+        // Unwritable path reports an error without leaving a temp file.
+        let missing = dir.join("no-such-dir").join("settings.json");
+        assert_eq!(
+            save_settings_to(&missing, &current, &valid),
+            Err("Couldn't save settings")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
+
     #[test]
-    fn different_copy_rows_still_share_one_pending_action_kind() {
-        assert!(same_kind(Pending::Copy(1), Pending::Copy(2)));
-        assert!(same_kind(Pending::Settings, Pending::Settings));
-        assert!(!same_kind(Pending::Key, Pending::Settings));
+    fn save_dictionary_writes_adds_and_removes_and_returns_canonical_order() {
+        let (store, dir) = store::tests::temp_store();
+        let words = save_dictionary_to(&store, &[], "Zed\r\n  alpha \r\n\r\n", 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(words, vec!["alpha", "Zed"]);
+        assert_eq!(store.dictionary().unwrap(), vec!["alpha", "Zed"]);
+
+        // No-op edit returns Ok(None) without bumping rev.
+        let rev_before = store.dict_rev().unwrap();
+        assert_eq!(
+            save_dictionary_to(&store, &words, "ALPHA\r\nzed", 200),
+            Ok(None)
+        );
+        assert_eq!(store.dict_rev().unwrap(), rev_before);
+
+        // Concurrent external addition is preserved when UI removes one word and adds another.
+        store
+            .edit_dictionary(&["External".into()], &[], 250)
+            .unwrap();
+        let updated = save_dictionary_to(&store, &words, "Zed\r\nBeta", 300)
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated, vec!["Beta", "External", "Zed"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_and_clear_remove_audio_without_startup_resurrection() {
+        let (store, dir) = store::tests::temp_store();
+        let dirs = store::tests::audio_dirs(&dir);
+        let retry = ActiveRetry::default();
+        std::fs::create_dir(&dirs.spool).unwrap();
+        std::fs::create_dir(&dirs.failed).unwrap();
+        let first = dirs.spool.join("100.wav");
+        let legacy_link = dirs.failed.join("100.wav");
+        let last = dirs.spool.join("300.wav");
+        std::fs::write(&first, b"audio").unwrap();
+        std::fs::hard_link(&first, &legacy_link).unwrap();
+        std::fs::write(&last, b"audio").unwrap();
+        let (a, _) = store
+            .insert_dictation_once(
+                crate::event::SessionId(100),
+                &NewRow {
+                    created_ms: 100,
+                    text: "first",
+                    status: store::PROVISIONAL,
+                    audio_path: first.to_str(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let b = store
+            .insert(&NewRow {
+                created_ms: 200,
+                text: "second",
+                status: store::OK,
+                ..Default::default()
+            })
+            .unwrap();
+        let c = store
+            .insert(&NewRow {
+                created_ms: 300,
+                text: "",
+                status: store::FAILED,
+                audio_path: last.to_str(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        assert_eq!(latest_text_from(&store).as_deref(), Some("second"));
+
+        delete_row_from(&store, &dirs, &retry, a).unwrap();
+        assert!(store.get(a).unwrap().is_none());
+        assert!(!first.exists());
+        assert!(!legacy_link.exists());
+        crate::persist::recover(&store, &crate::persist::RealFs, &dirs);
+        assert!(
+            store
+                .native_row(crate::event::SessionId(100))
+                .unwrap()
+                .is_none()
+        );
+
+        clear_before_from(&store, &dirs, &retry, 250).unwrap();
+        assert!(store.get(b).unwrap().is_none());
+        assert!(store.get(c).unwrap().is_some());
+        assert_eq!(latest_text_from(&store), None);
+
+        clear_before_from(&store, &dirs, &retry, i64::MAX).unwrap();
+        assert!(store.get(c).unwrap().is_none());
+        assert!(!last.exists());
+        crate::persist::recover(&store, &crate::persist::RealFs, &dirs);
+        assert!(store.search("", 10).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_keeps_the_row_when_owned_audio_cannot_be_removed() {
+        let (store, dir) = store::tests::temp_store();
+        let dirs = store::tests::audio_dirs(&dir);
+        let retry = ActiveRetry::default();
+        let blocked = dirs.spool.join("100.wav");
+        std::fs::create_dir_all(&blocked).unwrap();
+        let row = store
+            .insert(&NewRow {
+                audio_path: blocked.to_str(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        assert_eq!(
+            delete_row_from(&store, &dirs, &retry, row),
+            Err("Couldn't remove the recording")
+        );
+        assert_eq!(
+            store.get(row).unwrap().unwrap().audio_path.as_deref(),
+            blocked.to_str()
+        );
+
+        let outside = dir.join("outside.wav");
+        std::fs::write(&outside, b"audio").unwrap();
+        let external_row = store
+            .insert(&NewRow {
+                audio_path: outside.to_str(),
+                ..Default::default()
+            })
+            .unwrap();
+        delete_row_from(&store, &dirs, &retry, external_row).unwrap();
+        assert!(store.get(external_row).unwrap().is_none());
+        assert!(outside.is_file());
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ui_and_core_write_connections_share_wal_database() {
+        let (core_store, dir) = store::tests::temp_store();
+        let db = dir.join("t.db");
+        let ui_store = Store::open(&db).unwrap();
+
+        let row = core_store
+            .insert(&NewRow {
+                created_ms: 500,
+                text: "dictated text",
+                status: store::OK,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            latest_text_from(&ui_store).as_deref(),
+            Some("dictated text")
+        );
+
+        save_dictionary_to(&ui_store, &[], "Kubernetes\r\nSQLite", 600)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            core_store.active_vocabulary(10).unwrap(),
+            vec!["SQLite", "Kubernetes"]
+        );
+
+        delete_row_from(
+            &ui_store,
+            &store::tests::audio_dirs(&dir),
+            &ActiveRetry::default(),
+            row,
+        )
+        .unwrap();
+        assert!(core_store.get(row).unwrap().is_none());
+
+        assert_eq!(
+            copy_error(super::super::clipboard::ClipboardError::Busy),
+            "The clipboard is busy"
+        );
+        assert_eq!(
+            copy_error(super::super::clipboard::ClipboardError::Failed),
+            "Couldn't copy to the clipboard"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

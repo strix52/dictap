@@ -3,7 +3,7 @@
 //! until quit. The keyboard hook has its own thread (see `hook`).
 //! A second instance finds the window by class name and asks it to show history.
 
-use crate::event::{Action, ActionRequest, Event, PowerEvent, RequestId};
+use crate::event::{Event, PowerEvent};
 use std::cell::OnceCell;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::Sender;
@@ -199,18 +199,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         super::tray::WM_APP_TRAY => match super::tray::on_callback(hwnd, lparam) {
             super::tray::Action::History => super::app::show(super::app::Page::History),
             super::tray::Action::Settings => super::app::show(super::app::Page::Settings),
-            super::tray::Action::CopyLatest => send(Event::Ui(ActionRequest {
-                id: RequestId::next(),
-                window_generation: 0,
-                action: Action::CopyLatest,
-            })),
-            // The tray has no window to answer; generation 0 never matches one.
+            super::tray::Action::CopyLatest => super::app::copy_latest(hwnd),
             super::tray::Action::Autostart(on) => {
-                send(Event::Ui(ActionRequest {
-                    id: RequestId::next(),
-                    window_generation: 0,
-                    action: Action::SetAutostart(on),
-                }));
+                if let Err(e) = crate::autostart::set(on) {
+                    log::error!("autostart: {e}");
+                    send(Event::Notice {
+                        text: "Couldn't change start with Windows".into(),
+                        tone: super::overlay::Tone::Error,
+                    });
+                }
+                super::app::autostart_changed();
             }
             super::tray::Action::Quit => send(Event::Quit),
             super::tray::Action::None => {}

@@ -117,9 +117,11 @@ fn main() {
         spool: local.join("spool"),
         failed: local.join("failed"),
     };
-    win::app::init(dir.join("settings.json"), db);
+    let settings_path = paths.settings.clone();
     // Core first, so the hook uses the saved chord from the start.
     let core = core::Core::new(paths, store, tx.clone());
+    let (dirs, retry) = core.history_audio();
+    win::app::init(settings_path, db, dirs, retry);
     let ipc = {
         let tx = tx.clone();
         std::thread::Builder::new()
