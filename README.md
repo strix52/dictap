@@ -44,12 +44,13 @@ We built it after using [OpenWhispr](https://github.com/OpenWhispr/openwhispr) o
 
 ## Features
 
-- **Live transcript.** Words show in a small overlay as you speak. Audio streams to Gemini Live; if the stream fails, the recording is uploaded instead.
+- **Live transcript.** Words show in a small overlay as you speak. Audio streams to Gemini Live. If the stream fails, or returns no text within about 3 s of you stopping, the recording is uploaded instead.
 - **History with Retry.** Each dictation is saved locally before it's pasted. Failed recordings are kept and can be retried with one click.
 - **Copy last transcription** from the tray menu if the text did not reach your text box.
 - **Clipboard left alone.** dictap pastes via the clipboard, then restores what was there when it safely can (best effort; if the clipboard changed meanwhile, your newer copy wins). Dictated text is kept out of <kbd>Win</kbd> + <kbd>V</kbd> history and cloud clipboard.
 - **Custom dictionary** for names and jargon (`Kubernetes`, `PostgreSQL`). dictap sends up to 100 words per dictation, newest first. Edit it in the app or with [`dictap dict`](#dictionary-from-the-command-line). To add a word you're looking at, select it in any app and press the [add-word shortcut](#add-a-word-from-a-selection).
-- **Cancel** a slow transcription by pressing the hotkey twice. A countdown warns you before the 9:45 recording limit.
+- **Discard** a dictation with <kbd>Esc</kbd>, while recording or while it transcribes. Nothing is pasted or saved, and the recording is deleted. Pressing the hotkey twice still cancels a slow transcription. A countdown warns you before the 9:45 recording limit.
+- **Silent microphone check.** If a recording has no signal, the overlay says `Microphone is silent. Check <device>.` and nothing is pasted. The audio is kept so you can retry it.
 - **API key in Windows Credential Manager**, not in a file.
 - **Per-user install, no admin.** Start menu entry (so Start search and Raycast find it), start with Windows, uninstall from Settings › Apps.
 
@@ -115,7 +116,7 @@ Output goes to a pipe or file directly, which is how an agent's subprocess captu
 - No dictap servers, accounts or telemetry.
 - Audio goes from your PC to the provider (Google Gemini today) with your key, only while you're dictating. The microphone is closed otherwise.
 - History is a local SQLite file in `%APPDATA%\dictap`. You can set it to expire after 7, 30 or 90 days.
-- A recording is deleted once its transcript is confirmed complete. A live transcript is saved as *provisional* and its audio is kept (at most 20 files / 200 MiB) until you retry it. Failed recordings stay in `%LOCALAPPDATA%\dictap` until you retry or delete them.
+- A recording is deleted once its transcript arrives without an error. If the transcript is partial or failed, the audio stays in `%LOCALAPPDATA%\dictap\spool` so you can retry it, up to 20 files or 200 MiB. Past that, older recordings are removed. Deleting a dictation from History deletes its recording too.
 
 The provider's terms apply to the audio you send. Google may use data sent on the Gemini free tier to improve its products; paid keys are excluded.
 
