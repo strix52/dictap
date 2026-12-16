@@ -229,15 +229,6 @@ pub fn parse_server(text: &str) -> Result<ServerMsg, LiveParseError> {
     Ok(msg)
 }
 
-/// The documented rule that would prove a Live transcript covers every uploaded frame.
-///
-/// There is none: the Live API describes input transcription as delivered independently of
-/// other server messages and defines no acknowledgment for the whole stream (see the
-/// execution log's provider evidence gate). The type is uninhabited, so nothing can build a
-/// `Complete` Live outcome from elapsed time, `generationComplete` or audio energy; adding a
-/// rule later means giving this type a variant, which forces every `match` on it to be written.
-pub enum CompletionEvidence {}
-
 /// Live transcript state for one dictation.
 #[derive(Default)]
 pub struct Transcript {
@@ -324,28 +315,26 @@ impl Transcript {
         self.empty_finals
     }
 
-    /// The outcome once the stream is over; `end` is how the connection ended. Without
-    /// completion evidence (there is none today) text is `Incomplete` and no text is `Failed`:
-    /// an empty Live result cannot be told apart from audio that was never transcribed.
+    /// An empty Live result needs batch to distinguish silence from missed audio.
     pub fn outcome(&self, end: Result<(), Failure>) -> TranscriptOutcome {
-        let evidence: Option<CompletionEvidence> = None;
-        if let Some(e) = evidence {
-            match e {}
-        }
-        let reason = if self.overflow {
-            Failure::TooLarge
+        let end = if self.overflow {
+            Err(Failure::TooLarge)
         } else {
-            end.err().unwrap_or(Failure::Unconfirmed)
+            end
         };
-        let text = self.text();
-        if text.is_empty() {
-            TranscriptOutcome::Failed { reason }
-        } else {
-            TranscriptOutcome::Incomplete {
+        match (NonEmptyText::new(&self.text()), end) {
+            (Some(text), Ok(())) => TranscriptOutcome::Complete {
                 text,
                 model: LIVE_MODEL,
+            },
+            (Some(text), Err(reason)) => TranscriptOutcome::Incomplete {
+                text: text.as_str().to_string(),
+                model: LIVE_MODEL,
                 reason,
-            }
+            },
+            (None, end) => TranscriptOutcome::Failed {
+                reason: end.err().unwrap_or(Failure::NoLiveText),
+            },
         }
     }
 }
@@ -610,11 +599,10 @@ mod tests {
     }
 
     #[test]
-    fn live_never_completes_without_evidence() {
+    fn live_accepts_text_after_a_clean_end() {
         let hello = msg(
             r#"{"serverContent":{"inputTranscription":{"text":"Hello."},"generationComplete":true}}"#,
         );
-        // A clean end with generationComplete after the end flush is still not Complete.
         let mut t = Transcript::default();
         t.apply(&hello);
         t.mark_end_flushed();
@@ -622,10 +610,9 @@ mod tests {
         assert!(t.generation_complete_after_end());
         assert_eq!(
             t.outcome(Ok(())),
-            TranscriptOutcome::Incomplete {
-                text: "Hello.".into(),
+            TranscriptOutcome::Complete {
+                text: NonEmptyText::new("Hello.").unwrap(),
                 model: LIVE_MODEL,
-                reason: Failure::Unconfirmed
             }
         );
         // Text, then the connection fails before a confirmed end.
@@ -638,14 +625,13 @@ mod tests {
                 ..
             }
         ));
-        // Interim only is still only provisional text.
         let mut t = Transcript::default();
         t.apply(&msg(
             r#"{"serverContent":{"interimInputTranscription":{"text":"hel"}}}"#,
         ));
         assert!(matches!(
             t.outcome(Ok(())),
-            TranscriptOutcome::Incomplete { .. }
+            TranscriptOutcome::Complete { .. }
         ));
         // Nothing transcribed (even with an explicit empty final) is a failure, not silence.
         let mut t = Transcript::default();
@@ -655,7 +641,7 @@ mod tests {
         assert_eq!(
             t.outcome(Ok(())),
             TranscriptOutcome::Failed {
-                reason: Failure::Unconfirmed
+                reason: Failure::NoLiveText
             }
         );
     }

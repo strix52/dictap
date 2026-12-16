@@ -638,11 +638,13 @@ impl<S: Read + Write> Stream<'_, S> {
                 self.pending_since = None;
                 if self.end_accepted && self.final_deadline.is_none() {
                     self.final_deadline = Some(now + FINAL_MAX_WAIT);
-                    self.quiet_deadline = Some(now + if self.tr.is_empty() {
-                        FINAL_EMPTY_WAIT
-                    } else {
-                        FINAL_QUIET_GAP
-                    });
+                    self.quiet_deadline = Some(
+                        now + if self.tr.is_empty() {
+                            FINAL_EMPTY_WAIT
+                        } else {
+                            FINAL_QUIET_GAP
+                        },
+                    );
                 }
             }
 
@@ -996,13 +998,11 @@ mod tests {
             r.clock.elapsed() < FINAL_MAX_WAIT,
             "must not wait up to the maximum ceiling when quiet"
         );
-        // The transcript is never complete without evidence, however cleanly it ended.
         assert_eq!(
             r.tr.outcome(res),
-            TranscriptOutcome::Incomplete {
-                text: "Hello.".into(),
+            TranscriptOutcome::Complete {
+                text: crate::outcome::NonEmptyText::new("Hello.").unwrap(),
                 model: protocol::LIVE_MODEL,
-                reason: Failure::Unconfirmed
             }
         );
     }

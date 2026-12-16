@@ -173,7 +173,7 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         // A current database needs no write lock, so a read never waits on a writer.
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if version < 3 {
+        if version < 4 {
             // Checked again inside the lock: the app and the CLI may both open a fresh database.
             let tx = Transaction::new(&mut conn, TransactionBehavior::Immediate)?;
             let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -185,6 +185,15 @@ impl Store {
             }
             if version < 3 {
                 tx.execute_batch(MIGRATE_V3)?;
+            }
+            if version < 4 {
+                tx.execute_batch(
+                    "UPDATE transcriptions SET status = 'provisional'
+                     WHERE status = 'ok' AND audio_path IS NOT NULL AND source = 'dictap'
+                     AND EXISTS (SELECT 1 FROM meta WHERE key = 'audio-rule:' || source_id);
+                     DELETE FROM meta WHERE key LIKE 'audio-rule:%';
+                     PRAGMA user_version = 4;",
+                )?;
             }
             tx.commit()?;
         }
@@ -220,15 +229,6 @@ impl Store {
         session: SessionId,
         r: &NewRow<'_>,
     ) -> rusqlite::Result<(i64, bool)> {
-        self.insert_dictation_with_audio_rule(session, r, false)
-    }
-
-    pub fn insert_dictation_with_audio_rule(
-        &self,
-        session: SessionId,
-        r: &NewRow<'_>,
-        keep_audio: bool,
-    ) -> rusqlite::Result<(i64, bool)> {
         let tx = self.conn.unchecked_transaction()?;
         let sid = session_i64(session)?;
         let n = tx.execute(
@@ -249,12 +249,6 @@ impl Store {
         )?;
         if n == 1 {
             let row = tx.last_insert_rowid();
-            if keep_audio {
-                tx.execute(
-                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, 'keep')",
-                    [format!("audio-rule:{sid}")],
-                )?;
-            }
             tx.commit()?;
             return Ok((row, true));
         }
@@ -633,6 +627,7 @@ impl Store {
         Ok(change)
     }
 
+    #[cfg(test)]
     pub fn meta(&self, key: &str) -> rusqlite::Result<Option<String>> {
         self.conn
             .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
@@ -850,6 +845,39 @@ pub mod tests {
             .query_row("SELECT COUNT(*) FROM suggestions", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn migration_removes_audio_rules_and_preserves_retained_audio() {
+        let (s, dir) = temp_store();
+        let row = s
+            .insert_dictation_once(
+                SessionId(42),
+                &NewRow {
+                    created_ms: 1,
+                    text: "saved words",
+                    duration_ms: None,
+                    model: None,
+                    status: OK,
+                    error: None,
+                    audio_path: Some("spool/42.wav"),
+                },
+            )
+            .unwrap()
+            .0;
+        s.conn
+            .execute_batch(
+                "INSERT INTO meta VALUES ('audio-rule:42', 'keep'), ('other', '1');
+             PRAGMA user_version = 3;",
+            )
+            .unwrap();
+        drop(s);
+        let s = Store::open(&dir.join("t.db")).unwrap();
+        assert_eq!(s.meta("audio-rule:42").unwrap(), None);
+        assert_eq!(s.meta("other").unwrap().as_deref(), Some("1"));
+        let row = s.get(row).unwrap().unwrap();
+        assert_eq!(row.status, PROVISIONAL);
+        assert_eq!(row.audio_path.as_deref(), Some("spool/42.wav"));
     }
 
     #[test]

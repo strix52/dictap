@@ -51,8 +51,8 @@ pub enum Failure {
     Timeout,
     /// The microphone/spool side failed or dropped audio.
     Capture(String),
-    /// Live ended (or was stopped) without the provider confirming the whole stream.
-    Unconfirmed,
+    /// Live ended without any text.
+    NoLiveText,
     /// The transcript grew past the aggregate cap.
     TooLarge,
     /// Our own bookkeeping failed (a worker could not start, a queue was gone).
@@ -60,29 +60,15 @@ pub enum Failure {
 }
 
 impl Failure {
-    /// Whether this should raise the "may be cut off" warning when text is pasted. An
-    /// unconfirmed Live stream is expected on every dictation, so it is recorded (provisional
-    /// row, audio kept) without a warning; anything that actually went wrong warns.
-    pub fn warns(&self) -> bool {
-        !matches!(self, Failure::Unconfirmed)
-    }
-}
-
-impl Failure {
-    /// Whether the batch endpoint is worth trying on the saved audio after Live ended this
-    /// way. An unconfirmed Live stream is not an error, but an empty one is re-checked in
-    /// batch so silence resolves to a recognized "nothing heard" instead of a failure; the
-    /// core handles that case separately from this predicate.
+    /// Whether the batch endpoint is worth trying on the saved audio.
     pub fn wants_fallback(&self) -> bool {
         match self {
             Failure::Provider(e) => e.is_retryable(),
             Failure::Protocol(_) | Failure::Timeout | Failure::Internal(_) | Failure::TooLarge => {
                 true
             }
-            Failure::Cancelled
-            | Failure::Interrupted
-            | Failure::Capture(_)
-            | Failure::Unconfirmed => false,
+            Failure::NoLiveText => true,
+            Failure::Cancelled | Failure::Interrupted | Failure::Capture(_) => false,
         }
     }
 }
@@ -96,7 +82,7 @@ impl fmt::Display for Failure {
             Failure::Interrupted => f.write_str("Interrupted (locked or asleep)"),
             Failure::Timeout => f.write_str("Timed out"),
             Failure::Capture(s) => write!(f, "Recording problem: {s}"),
-            Failure::Unconfirmed => f.write_str(UNCONFIRMED_MESSAGE),
+            Failure::NoLiveText => f.write_str("Live returned no text"),
             Failure::TooLarge => f.write_str("Transcript too long"),
             Failure::Internal(s) => write!(f, "Internal error: {s}"),
         }
@@ -105,7 +91,7 @@ impl fmt::Display for Failure {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TranscriptOutcome {
-    /// Confirmed complete, non-empty.
+    /// Usable, non-empty transcript.
     Complete {
         text: NonEmptyText,
         model: &'static str,
@@ -114,7 +100,7 @@ pub enum TranscriptOutcome {
     Empty {
         model: &'static str,
     },
-    /// Text we have but cannot call complete (Live without confirmation, or a failure part-way).
+    /// Text recovered after a failure.
     Incomplete {
         text: String,
         model: &'static str,

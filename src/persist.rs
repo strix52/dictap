@@ -81,7 +81,11 @@ pub fn decide_commit(
     };
     match provider {
         TranscriptOutcome::Complete { text, model } => CommitDecision {
-            status: if clean { store::OK } else { store::PROVISIONAL },
+            status: if clean && save_only.is_none() {
+                store::OK
+            } else {
+                store::PROVISIONAL
+            },
             text: text.as_str().to_string(),
             model: Some(model),
             error: if clean { None } else { note },
@@ -98,13 +102,9 @@ pub fn decide_commit(
             status: store::PROVISIONAL,
             text: text.clone(),
             model: Some(model),
-            error: if clean && !reason.warns() {
-                None
-            } else {
-                Some(join(reason, note))
-            },
+            error: Some(join(reason, note)),
             keep_audio: true,
-            incomplete_paste: reason.warns() || !clean,
+            incomplete_paste: true,
             may_deliver: save_only.is_none(),
             nothing_heard: false,
         },
@@ -258,7 +258,7 @@ pub fn persist_dictation(
         error: d.error.as_deref(),
         audio_path: has_audio.then_some(&*spool_str),
     };
-    let (row, fresh) = store.insert_dictation_with_audio_rule(c.session, &new, d.keep_audio)?;
+    let (row, fresh) = store.insert_dictation_once(c.session, &new)?;
     if !fresh {
         return Ok(Persisted {
             row_id: Some(row),
@@ -460,8 +460,7 @@ fn reconcile(
         if !in_spool {
             return;
         }
-        let keep = store.meta(&format!("audio-rule:{}", id.0));
-        if row.status == store::OK && matches!(keep, Ok(None)) {
+        if row.status == store::OK {
             // A clean result whose recording was due for deletion.
             if gone(fs, path).is_ok() {
                 let _ = store.clear_audio_if_matches(row.id, path);
@@ -740,7 +739,7 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_text_is_provisional_and_warns_only_for_real_problems() {
+    fn incomplete_text_is_provisional_and_warns() {
         let inc = |reason| TranscriptOutcome::Incomplete {
             text: "partial".into(),
             model: "live",
@@ -754,43 +753,6 @@ mod tests {
         assert_eq!(d.status, store::PROVISIONAL);
         assert!(d.keep_audio && d.incomplete_paste && d.may_deliver);
         assert_eq!(d.model, Some("live"));
-        // Unconfirmed Live: recorded and kept, but not a warning on every dictation.
-        let d = decide_commit(
-            &inc(Failure::Unconfirmed),
-            &clean(),
-            &FinishDisposition::Deliver,
-        );
-        assert_eq!(d.status, store::PROVISIONAL);
-        assert!(d.keep_audio && !d.incomplete_paste);
-        assert_eq!(d.error, None);
-        // ...unless the capture itself had trouble.
-        let bad = CaptureReport {
-            dropped_chunks: 1,
-            ..clean()
-        };
-        assert!(
-            decide_commit(
-                &inc(Failure::Unconfirmed),
-                &bad,
-                &FinishDisposition::Deliver
-            )
-            .incomplete_paste
-        );
-        let d = decide_commit(
-            &inc(Failure::Unconfirmed),
-            &bad,
-            &FinishDisposition::Deliver,
-        );
-        assert!(d.error.as_deref().unwrap().contains("audio chunks dropped"));
-        assert!(
-            decide_commit(
-                &inc(Failure::Timeout),
-                &clean(),
-                &FinishDisposition::Deliver
-            )
-            .error
-            .is_some()
-        );
     }
 
     #[test]
@@ -804,7 +766,7 @@ mod tests {
         let blank = TranscriptOutcome::Incomplete {
             text: String::new(),
             model: "live",
-            reason: Failure::Unconfirmed,
+            reason: Failure::Timeout,
         };
         let d = decide_commit(&blank, &clean(), &FinishDisposition::Deliver);
         assert_eq!((d.status, d.may_deliver), (store::FAILED, false));

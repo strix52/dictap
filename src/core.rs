@@ -266,6 +266,7 @@ enum ProviderStage {
     RunningBatch {
         job: JobId,
         partial: String,
+        reason: Failure,
     },
     Ready(TranscriptOutcome),
 }
@@ -382,9 +383,7 @@ fn best_known(partial: &str, reason: Failure) -> TranscriptOutcome {
 /// What batch should be tried for after Live ended this way: (text so far, reason).
 fn fallback_of(o: &TranscriptOutcome) -> Option<(String, Failure)> {
     match o {
-        TranscriptOutcome::Failed { reason }
-            if reason.wants_fallback() || *reason == Failure::Unconfirmed =>
-        {
+        TranscriptOutcome::Failed { reason } if reason.wants_fallback() => {
             Some((String::new(), reason.clone()))
         }
         TranscriptOutcome::Incomplete { text, reason, .. } if reason.wants_fallback() => {
@@ -394,15 +393,17 @@ fn fallback_of(o: &TranscriptOutcome) -> Option<(String, Failure)> {
     }
 }
 
-fn batch_outcome(result: Result<BatchText, GeminiError>, partial: &str) -> TranscriptOutcome {
+fn batch_outcome(
+    result: Result<BatchText, GeminiError>,
+    partial: &str,
+    reason: Failure,
+) -> TranscriptOutcome {
     match result {
         Ok(BatchText::Text(text)) => TranscriptOutcome::Complete {
             text,
             model: BATCH_MODEL,
         },
-        Ok(BatchText::Empty) if !partial.trim().is_empty() => {
-            best_known(partial, Failure::Unconfirmed)
-        }
+        Ok(BatchText::Empty) if reason != Failure::NoLiveText => best_known(partial, reason),
         Ok(BatchText::Empty) => TranscriptOutcome::Empty { model: BATCH_MODEL },
         Err(e) => best_known(partial, Failure::Provider(e)),
     }
@@ -1235,7 +1236,11 @@ impl<R: Runtime> Core<R> {
                     match self.rt.emit(Effect::StartBatch { job, work }) {
                         Ok(()) => {
                             f.give_up = self.now.mono + batch::max_wait(len) + BATCH_SLACK;
-                            f.provider = ProviderStage::RunningBatch { job, partial };
+                            f.provider = ProviderStage::RunningBatch {
+                                job,
+                                partial,
+                                reason,
+                            };
                             return Step::Wait;
                         }
                         Err(e) => {
@@ -1448,18 +1453,19 @@ impl<R: Runtime> Core<R> {
                     && f.ctx.id == session
                     && matches!(&f.provider, ProviderStage::RunningBatch { job: j, .. } if *j == job)
                 {
-                    let ProviderStage::RunningBatch { partial, .. } =
-                        std::mem::replace(&mut f.provider, ProviderStage::WaitingLive)
+                    let ProviderStage::RunningBatch {
+                        partial, reason, ..
+                    } = std::mem::replace(&mut f.provider, ProviderStage::WaitingLive)
                     else {
                         return;
                     };
-                    f.provider = ProviderStage::Ready(batch_outcome(result, &partial));
+                    f.provider = ProviderStage::Ready(batch_outcome(result, &partial, reason));
                     return self.advance();
                 }
                 if self.discard.contains(&session) {
                     self.reap(session);
                 } else {
-                    let late = batch_outcome(result, "");
+                    let late = batch_outcome(result, "", Failure::NoLiveText);
                     self.settle_late(session, Some(&late));
                 }
             }
@@ -1943,11 +1949,10 @@ mod tests {
         }
     }
 
-    fn unconfirmed(text: &str) -> TranscriptOutcome {
-        TranscriptOutcome::Incomplete {
-            text: text.into(),
+    fn live_text(text: &str) -> TranscriptOutcome {
+        TranscriptOutcome::Complete {
+            text: NonEmptyText::new(text).unwrap(),
             model: LIVE_MODEL,
-            reason: Failure::Unconfirmed,
         }
     }
 
@@ -2066,28 +2071,22 @@ mod tests {
     // ------------------------------------------------------------ the normal path
 
     #[test]
-    fn unconfirmed_live_text_is_saved_provisionally_pasted_and_keeps_audio() {
+    fn live_text_is_saved_pasted_and_audio_is_deleted() {
         let mut h = H::new();
         let id = h.record();
         h.ev(Event::Toggle);
-        h.live(id, unconfirmed("hello world"));
+        h.live(id, live_text("hello world"));
         assert!(h.fx().pastes().is_empty(), "the WAV isn't closed yet");
         h.captured(id, AudioState::Finalized);
         let rows = h.rows();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].status, store::PROVISIONAL);
+        assert_eq!(rows[0].status, store::OK);
         assert_eq!(rows[0].text, "hello world");
-        assert!(
-            rows[0].audio_path.is_some(),
-            "provisional keeps the audio for Retry"
-        );
+        assert!(rows[0].audio_path.is_none());
         let pastes = h.fx().pastes();
         assert_eq!(pastes.len(), 1);
         assert_eq!(pastes[0].text, "hello world");
-        assert!(
-            !pastes[0].incomplete,
-            "an unconfirmed stream alone doesn't warn"
-        );
+        assert!(!pastes[0].incomplete);
         assert!(matches!(h.core.state, State::Idle));
     }
 
@@ -2098,7 +2097,7 @@ mod tests {
         h.ev(Event::Toggle);
         h.captured(id, AudioState::Finalized);
         assert!(h.rows().is_empty());
-        h.live(id, unconfirmed("late live"));
+        h.live(id, live_text("late live"));
         assert_eq!(h.rows().len(), 1);
         assert_eq!(h.fx().pastes().len(), 1);
     }
@@ -2167,7 +2166,7 @@ mod tests {
         h.live(
             id,
             TranscriptOutcome::Failed {
-                reason: Failure::Unconfirmed,
+                reason: Failure::NoLiveText,
             },
         );
         h.captured(id, AudioState::Finalized);
@@ -2263,7 +2262,7 @@ mod tests {
         let mut h = H::new();
         let id = h.record();
         h.ev(Event::Power(PowerEvent::Lock));
-        h.live(id, unconfirmed("secret stuff"));
+        h.live(id, live_text("secret stuff"));
         h.captured(id, AudioState::Finalized);
         assert!(h.fx().pastes().is_empty());
         let rows = h.rows();
@@ -2273,7 +2272,7 @@ mod tests {
         h.ev(Event::Power(PowerEvent::Unlock));
         let id2 = h.record();
         h.ev(Event::Toggle);
-        h.live(id2, unconfirmed("second"));
+        h.live(id2, live_text("second"));
         h.captured(id2, AudioState::Finalized);
         assert_eq!(h.fx().pastes().len(), 1);
         assert_eq!(h.fx().pastes()[0].text, "second");
@@ -2285,7 +2284,7 @@ mod tests {
         let id = h.record();
         h.ev(Event::Toggle);
         h.ev(Event::Power(PowerEvent::Lock));
-        h.live(id, unconfirmed("words"));
+        h.live(id, live_text("words"));
         h.captured(id, AudioState::Finalized);
         assert!(h.fx().pastes().is_empty());
         assert_eq!(h.rows().len(), 1);
@@ -2298,7 +2297,7 @@ mod tests {
         h.ev(Event::Toggle);
         h.ev(Event::Quit);
         assert!(h.core.quit_by.is_some());
-        h.live(id, unconfirmed("goodbye"));
+        h.live(id, live_text("goodbye"));
         h.captured(id, AudioState::Finalized);
         assert!(h.fx().pastes().is_empty());
         assert_eq!(h.rows()[0].text, "goodbye");
@@ -2386,7 +2385,7 @@ mod tests {
         assert_eq!(h.fx().last_text().as_deref(), Some("Cancelled"));
         // The workers report afterwards; none of it lands anywhere.
         h.captured(id, AudioState::Finalized);
-        h.live(id, unconfirmed("never mind"));
+        h.live(id, live_text("never mind"));
         h.assert_nothing_kept(id);
         assert!(h.core.live_slot.is_none());
     }
@@ -2399,7 +2398,7 @@ mod tests {
         h.ev(Event::Cancel);
         assert!(matches!(h.core.state, State::Idle));
         h.captured(id, AudioState::Finalized);
-        h.live(id, unconfirmed("too late"));
+        h.live(id, live_text("too late"));
         h.assert_nothing_kept(id);
     }
 
@@ -2412,7 +2411,7 @@ mod tests {
         assert!(matches!(h.core.state, State::Finishing(_)));
         h.ev(Event::Cancel);
         assert!(!h.core.dirs.spool_path(id).exists(), "deleted at once");
-        h.live(id, unconfirmed("too late"));
+        h.live(id, live_text("too late"));
         h.assert_nothing_kept(id);
     }
 
@@ -2464,11 +2463,11 @@ mod tests {
         h.ev(Event::Cancel);
         assert_eq!(armed(&h), vec![true, false]);
         h.captured(id, AudioState::Finalized);
-        h.live(id, unconfirmed("discarded"));
+        h.live(id, live_text("discarded"));
         // A fresh dictation works normally afterwards.
         let id2 = h.record();
         h.ev(Event::Toggle);
-        h.live(id2, unconfirmed("hello"));
+        h.live(id2, live_text("hello"));
         h.captured(id2, AudioState::Finalized);
         assert_eq!(h.rows().len(), 1);
     }
@@ -2549,7 +2548,7 @@ mod tests {
         h.captured(id, AudioState::Finalized);
         h.wait(FINISH_WAIT + Duration::from_secs(1)); // gave up while Live was still running
         assert!(h.core.late_rows.contains_key(&id));
-        h.live(id, unconfirmed("it did arrive"));
+        h.live(id, live_text("it did arrive"));
         let rows = h.rows();
         assert_eq!(rows[0].text, "it did arrive");
         assert_eq!(rows[0].status, store::PROVISIONAL);
@@ -2562,7 +2561,7 @@ mod tests {
         let mut h = H::new();
         let id = h.record();
         h.ev(Event::Toggle);
-        h.live(id, unconfirmed("one"));
+        h.live(id, live_text("one"));
         h.captured(id, AudioState::Finalized);
         let first_row = h.rows()[0].id;
         let id2 = h.record();
@@ -2618,7 +2617,7 @@ mod tests {
             }),
         });
         assert!(matches!(h.core.state, State::Finishing(_)));
-        h.live(id, unconfirmed("before it died"));
+        h.live(id, live_text("before it died"));
         let rows = h.rows();
         assert_eq!(
             rows[0].status,
@@ -2739,7 +2738,7 @@ mod tests {
         h.core.rt.fail_paste = true;
         let id = h.record();
         h.ev(Event::Toggle);
-        h.live(id, unconfirmed("text"));
+        h.live(id, live_text("text"));
         h.captured(id, AudioState::Finalized);
         assert!(h.core.paste_pending.is_none());
         assert_eq!(h.rows()[0].paste.as_deref(), Some("failed:worker"));
@@ -2783,7 +2782,7 @@ mod tests {
         let mut h = H::new();
         let id = h.record();
         h.ev(Event::Toggle);
-        h.live(id, unconfirmed("text"));
+        h.live(id, live_text("text"));
         h.captured(id, AudioState::Finalized);
         assert_eq!(h.core.paste_pending, Some(id));
         let before = h.fx().presents().len();
@@ -2919,7 +2918,7 @@ mod tests {
         assert!(h.batch_jobs().is_empty());
         h.ev(Event::Toggle);
         let id = h.id();
-        h.live(id, unconfirmed("x"));
+        h.live(id, live_text("x"));
         h.captured(id, AudioState::Finalized);
         // Occupy the slot with a key check, then try again.
         let kt = request(&mut h, Action::TestKey);
