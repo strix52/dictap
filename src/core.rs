@@ -114,17 +114,6 @@ pub enum Effect {
     CaptureSelection,
     /// Whether Escape cancels: on while a dictation is active.
     EscapeArmed(bool),
-    /// Read the field this transcript was just pasted into, to catch the user's corrections.
-    Watch {
-        session: SessionId,
-        text: String,
-        hwnd: isize,
-        pid: u32,
-    },
-    /// Stop reading. With `flush`, report what the last read found.
-    WatchStop {
-        flush: bool,
-    },
 }
 
 pub trait Runtime {
@@ -139,8 +128,6 @@ pub trait Runtime {
 pub struct NativeRuntime {
     events: Sender<Event>,
     paste: Option<Sender<paste::Job>>,
-    /// Started on the first watch, so nothing runs while the setting is off.
-    watch: Option<Sender<crate::win::uia_watch::Cmd>>,
 }
 
 impl NativeRuntime {
@@ -152,18 +139,7 @@ impl NativeRuntime {
                 None
             }
         };
-        NativeRuntime {
-            events,
-            paste,
-            watch: None,
-        }
-    }
-
-    fn watch_tx(&mut self) -> io::Result<&Sender<crate::win::uia_watch::Cmd>> {
-        if self.watch.is_none() {
-            self.watch = Some(crate::win::uia_watch::spawn(self.events.clone())?);
-        }
-        Ok(self.watch.as_ref().expect("just set"))
+        NativeRuntime { events, paste }
     }
 
     fn paste_tx(&self) -> io::Result<&Sender<paste::Job>> {
@@ -255,26 +231,6 @@ impl Runtime for NativeRuntime {
                 crate::win::hook::set_escape(on);
                 Ok(())
             }
-            Effect::Watch {
-                session,
-                text,
-                hwnd,
-                pid,
-            } => self
-                .watch_tx()?
-                .send(crate::win::uia_watch::Cmd::Watch {
-                    session,
-                    text,
-                    hwnd,
-                    pid,
-                })
-                .map_err(io::Error::other),
-            Effect::WatchStop { flush } => match &self.watch {
-                Some(tx) => tx
-                    .send(crate::win::uia_watch::Cmd::Stop { flush })
-                    .map_err(io::Error::other),
-                None => Ok(()),
-            },
         }
     }
 }
@@ -397,12 +353,6 @@ pub struct Core<R: Runtime = NativeRuntime> {
     hud_epoch: u64,
     hud_owner: Option<HudOwner>,
     paste_pending: Option<SessionId>,
-    /// The transcript and window of the paste in flight, kept for the correction watcher.
-    paste_watch: Option<(SessionId, String, PasteTarget)>,
-    /// The dictation whose field the watcher is reading.
-    watching: Option<SessionId>,
-    /// A dictation whose findings are on their way after a new dictation began.
-    flushing: Option<SessionId>,
     /// An add-word capture is with the paste worker.
     capturing: bool,
     tray_on: bool,
@@ -509,9 +459,6 @@ impl<R: Runtime> Core<R> {
             hud_epoch: 0,
             hud_owner: None,
             paste_pending: None,
-            paste_watch: None,
-            watching: None,
-            flushing: None,
             capturing: false,
             tray_on: false,
             escape_on: false,
@@ -681,49 +628,6 @@ impl<R: Runtime> Core<R> {
         }
     }
 
-    /// Ends the correction watcher. With `flush`, whatever its last read found still arrives.
-    fn stop_watch(&mut self, flush: bool) {
-        self.paste_watch = None;
-        self.flushing = None;
-        if let Some(s) = self.watching.take() {
-            self.flushing = flush.then_some(s);
-            self.fx(Effect::WatchStop { flush });
-        }
-    }
-
-    /// Corrections found in the field after a paste become pending suggestions.
-    fn learned(&mut self, session: SessionId, pairs: Vec<crate::learn::Pair>) {
-        let current = self.watching == Some(session);
-        if !(current || self.flushing == Some(session))
-            || !self.settings.learn_corrections
-            || self.quit_by.is_some()
-        {
-            return;
-        }
-        if current {
-            self.watching = None;
-        } else {
-            self.flushing = None;
-        }
-        let mut added = Vec::new();
-        for p in &pairs {
-            match self
-                .store
-                .suggest(&p.word, Some(&p.heard), self.now.unix_ms)
-            {
-                Ok(true) => added.push(p.word.clone()),
-                Ok(false) => {}
-                Err(e) => log::error!("suggest: {e}"),
-            }
-        }
-        if added.is_empty() {
-            return;
-        }
-        log::info!("learned {} suggestion(s)", added.len());
-        self.fx(Effect::DictionaryChanged);
-        self.notice(&format!("Suggested: {}", added.join(", ")), Tone::Info);
-    }
-
     fn history_changed(&mut self) {
         self.fx(Effect::HistoryChanged);
     }
@@ -757,7 +661,6 @@ impl<R: Runtime> Core<R> {
                 log::info!("power: {p:?}");
                 match p {
                     PowerEvent::Suspend | PowerEvent::Lock => {
-                        self.stop_watch(false);
                         self.gate.block();
                         self.interrupt(Failure::Interrupted);
                     }
@@ -777,7 +680,6 @@ impl<R: Runtime> Core<R> {
             Event::Live { session, outcome } => self.live_done(session, outcome),
             Event::Batch { job, result } => self.batch_done(job, result),
             Event::Pasted(p) => self.pasted(p),
-            Event::Learned { session, pairs } => self.learned(session, pairs),
             Event::Copied { request, result } => {
                 if let Some(g) = self.pending_ui.remove(&request) {
                     if let Err(e) = &result {
@@ -831,7 +733,6 @@ impl<R: Runtime> Core<R> {
     }
 
     fn quit(&mut self) {
-        self.stop_watch(false);
         self.gate.block();
         if self.quit_by.is_none() {
             self.quit_by = Some(self.now.mono + QUIT_WAIT);
@@ -904,7 +805,6 @@ impl<R: Runtime> Core<R> {
     }
 
     fn start(&mut self) {
-        self.stop_watch(true);
         let Some(key) = self.key.clone() else {
             self.notice(&GeminiError::KeyMissing.to_string(), Tone::Error);
             return;
@@ -1475,10 +1375,6 @@ impl<R: Runtime> Core<R> {
             permission: f.ctx.delivery.clone(),
         };
         self.paste_pending = Some(session);
-        self.paste_watch = f
-            .target
-            .filter(|_| self.settings.learn_corrections)
-            .map(|t| (session, decision.text.clone(), t));
         if let Err(e) = self.rt.emit(Effect::Paste(req)) {
             log::error!("core {}: paste not handed over: {e}", session.0);
             self.paste_pending = None;
@@ -1494,20 +1390,6 @@ impl<R: Runtime> Core<R> {
         }
         if self.paste_pending == Some(p.session) {
             self.paste_pending = None;
-        }
-        if let Some((session, text, target)) = self.paste_watch.take()
-            && session == p.session
-            && matches!(p.outcome, paste::Outcome::Attempted)
-            && self.settings.learn_corrections
-            && self.quit_by.is_none()
-        {
-            self.watching = Some(session);
-            self.fx(Effect::Watch {
-                session,
-                text,
-                hwnd: target.hwnd.0,
-                pid: target.process_id,
-            });
         }
         let owner = HudOwner::Dictation(p.session);
         match p.outcome.notice(p.incomplete) {
@@ -1743,27 +1625,6 @@ impl<R: Runtime> Core<R> {
                     }
                 }
             }
-            Action::Suggestion { word, accept } => {
-                let words = [word];
-                let done = if accept {
-                    self.store
-                        .accept_suggestions(&words, self.now.unix_ms)
-                        .map(|c| !c.not_found.is_empty())
-                } else {
-                    self.store
-                        .reject_suggestions(&words)
-                        .map(|c| !c.not_found.is_empty())
-                };
-                match done {
-                    Ok(false) => Ok(ActionSuccess::Done),
-                    // Someone else got there first; the page refreshes either way.
-                    Ok(true) => Err(fail("That suggestion is already gone")),
-                    Err(e) => {
-                        log::error!("suggestion: {e}");
-                        Err(fail("Couldn't save the dictionary"))
-                    }
-                }
-            }
             Action::SetApiKey(k) => self.set_key(&k),
             Action::TestKey => match self.start_key_test(Some(id)) {
                 Ok(()) => {
@@ -1893,9 +1754,6 @@ impl<R: Runtime> Core<R> {
         self.fx(Effect::SetChord(s.chord()));
         self.fx(Effect::SetAddChord(s.add_word_chord()));
         let prune = s.keep_days != self.settings.keep_days;
-        if !s.learn_corrections {
-            self.stop_watch(false);
-        }
         self.settings = s;
         if prune {
             self.prune_history();
@@ -2949,196 +2807,6 @@ mod tests {
         ));
     }
 
-    // ------------------------------------------------------------ correction watcher
-
-    fn watching_harness() -> H {
-        let mut h = H::with(
-            Settings {
-                learn_corrections: true,
-                ..Settings::default()
-            },
-            Some(secret()),
-        );
-        h.core.rt.target = Some(PasteTarget {
-            hwnd: crate::win::window::Window(77),
-            process_id: 9,
-            thread_id: 3,
-        });
-        h
-    }
-
-    /// Dictates "text" and reports the paste as sent.
-    fn dictate_and_paste(h: &mut H) -> SessionId {
-        let id = h.record();
-        h.ev(Event::Toggle);
-        h.live(id, unconfirmed("text"));
-        h.captured(id, AudioState::Finalized);
-        let row = h.rows()[0].id;
-        h.ev(Event::Pasted(paste::Pasted {
-            session: id,
-            row_id: row,
-            incomplete: false,
-            outcome: Outcome::Attempted,
-        }));
-        id
-    }
-
-    fn watches(h: &H) -> Vec<(SessionId, String, isize, u32)> {
-        h.fx()
-            .fx
-            .iter()
-            .filter_map(|e| match e {
-                Effect::Watch {
-                    session,
-                    text,
-                    hwnd,
-                    pid,
-                } => Some((*session, text.clone(), *hwnd, *pid)),
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn stops(h: &H) -> Vec<bool> {
-        h.fx()
-            .fx
-            .iter()
-            .filter_map(|e| match e {
-                Effect::WatchStop { flush } => Some(*flush),
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn pair(heard: &str, word: &str) -> crate::learn::Pair {
-        crate::learn::Pair {
-            heard: heard.into(),
-            word: word.into(),
-        }
-    }
-
-    #[test]
-    fn nothing_is_watched_while_the_setting_is_off() {
-        let mut h = H::new();
-        h.core.rt.target = Some(PasteTarget {
-            hwnd: crate::win::window::Window(77),
-            process_id: 9,
-            thread_id: 3,
-        });
-        dictate_and_paste(&mut h);
-        assert!(watches(&h).is_empty());
-    }
-
-    #[test]
-    fn a_sent_paste_starts_the_watcher_on_that_window() {
-        let mut h = watching_harness();
-        let id = dictate_and_paste(&mut h);
-        assert_eq!(watches(&h), vec![(id, "text".to_string(), 77, 9)]);
-    }
-
-    #[test]
-    fn a_paste_that_never_went_in_is_not_watched() {
-        let mut h = watching_harness();
-        let id = h.record();
-        h.ev(Event::Toggle);
-        h.live(id, unconfirmed("text"));
-        h.captured(id, AudioState::Finalized);
-        let row = h.rows()[0].id;
-        h.ev(Event::Pasted(paste::Pasted {
-            session: id,
-            row_id: row,
-            incomplete: false,
-            outcome: Outcome::Copied("no target"),
-        }));
-        assert!(watches(&h).is_empty());
-        assert!(stops(&h).is_empty());
-    }
-
-    #[test]
-    fn findings_become_pending_suggestions() {
-        let mut h = watching_harness();
-        let id = dictate_and_paste(&mut h);
-        h.ev(Event::Learned {
-            session: id,
-            pairs: vec![pair("acync", "async")],
-        });
-        let s = h.core.store.suggestions().unwrap();
-        assert_eq!(s.len(), 1);
-        assert_eq!(
-            (s[0].word.as_str(), s[0].heard.as_deref()),
-            ("async", Some("acync"))
-        );
-        assert!(
-            h.core.store.dictionary().unwrap().is_empty(),
-            "nothing is added by itself"
-        );
-    }
-
-    #[test]
-    fn a_new_dictation_flushes_the_old_watch_and_accepts_its_findings_once() {
-        let mut h = watching_harness();
-        let first = dictate_and_paste(&mut h);
-        h.record();
-        assert_eq!(stops(&h), vec![true]);
-        h.ev(Event::Learned {
-            session: first,
-            pairs: vec![pair("acync", "async")],
-        });
-        assert_eq!(h.core.store.suggestions().unwrap().len(), 1);
-        h.ev(Event::Learned {
-            session: first,
-            pairs: vec![pair("kube", "Kubernetes")],
-        });
-        assert_eq!(
-            h.core.store.suggestions().unwrap().len(),
-            1,
-            "second report is stale"
-        );
-    }
-
-    #[test]
-    fn findings_from_a_session_never_watched_are_dropped() {
-        let mut h = watching_harness();
-        dictate_and_paste(&mut h);
-        h.ev(Event::Learned {
-            session: SessionId(1),
-            pairs: vec![pair("acync", "async")],
-        });
-        assert!(h.core.store.suggestions().unwrap().is_empty());
-    }
-
-    #[test]
-    fn lock_and_quit_abandon_without_flushing() {
-        let mut h = watching_harness();
-        let id = dictate_and_paste(&mut h);
-        h.ev(Event::Power(PowerEvent::Lock));
-        assert_eq!(stops(&h), vec![false]);
-        h.ev(Event::Learned {
-            session: id,
-            pairs: vec![pair("acync", "async")],
-        });
-        assert!(h.core.store.suggestions().unwrap().is_empty());
-
-        let mut h = watching_harness();
-        dictate_and_paste(&mut h);
-        h.ev(Event::Quit);
-        assert_eq!(stops(&h), vec![false]);
-    }
-
-    #[test]
-    fn turning_the_setting_off_stops_the_watcher() {
-        let mut h = watching_harness();
-        let id = dictate_and_paste(&mut h);
-        let req = request(&mut h, Action::SaveSettings(Settings::default()));
-        assert_eq!(reply_for(&h, req), vec![Ok(ActionSuccess::SettingsSaved)]);
-        assert_eq!(stops(&h), vec![false]);
-        h.ev(Event::Learned {
-            session: id,
-            pairs: vec![pair("acync", "async")],
-        });
-        assert!(h.core.store.suggestions().unwrap().is_empty());
-    }
-
     #[test]
     fn every_present_carries_the_epoch_of_its_owner() {
         let mut h = H::new();
@@ -3365,39 +3033,6 @@ mod tests {
             request: RequestId::next(),
             result: Ok(()),
         });
-    }
-
-    #[test]
-    fn a_suggestion_can_be_accepted_or_dismissed_from_the_page() {
-        let mut h = H::new();
-        h.core.store.suggest("Orca", None, 1).unwrap();
-        h.core.store.suggest("Zed", None, 1).unwrap();
-        let req = request(
-            &mut h,
-            Action::Suggestion {
-                word: "Orca".into(),
-                accept: true,
-            },
-        );
-        assert_eq!(reply_for(&h, req), vec![Ok(ActionSuccess::Done)]);
-        assert_eq!(h.core.store.dictionary().unwrap(), vec!["Orca".to_string()]);
-        let req = request(
-            &mut h,
-            Action::Suggestion {
-                word: "Zed".into(),
-                accept: false,
-            },
-        );
-        assert_eq!(reply_for(&h, req), vec![Ok(ActionSuccess::Done)]);
-        assert!(h.core.store.suggestions().unwrap().is_empty());
-        let req = request(
-            &mut h,
-            Action::Suggestion {
-                word: "Zed".into(),
-                accept: true,
-            },
-        );
-        assert!(reply_for(&h, req)[0].is_err());
     }
 
     #[test]

@@ -15,9 +15,6 @@ usage: dictap dict list [--json]
        dictap dict add [--json] <word>...
        dictap dict remove [--json] <word>...
        dictap dict set [--json] [--expect-rev N] [--allow-empty] (<word>... | -)
-       dictap dict suggestions [--json]
-       dictap dict accept [--json] <word>...
-       dictap dict reject [--json] <word>...
        dictap dict help
 
 Words are 1 to 100 characters. Quote a phrase to keep it as one word, and put `--`
@@ -28,11 +25,6 @@ Every write ends with `rev N`, the dictionary revision after that write. Pass it
 `set --expect-rev` to refuse the change if the dictionary has changed since.
 With --json, `list` prints {rev, budget, words}. `add`, `remove` and `set` print
 {rev, added, exists, removed, not_found}; `set` fills only added and removed.
-
-`suggestions` lists words dictap proposes adding, never sent to Gemini until accepted.
-`accept` adds them to the dictionary; `reject` hides them for good. With --json,
-`suggestions` prints {rev, suggestions: [{word, heard, count, first_ms, last_ms}]},
-`accept` prints {rev, accepted, exists, not_found} and `reject` {rev, rejected, not_found}.
 
 Exit codes: 0 ok, 1 usage, 2 database error or busy, 3 revision conflict.";
 
@@ -60,17 +52,6 @@ pub enum Cmd {
         json: bool,
     },
     Remove {
-        words: Vec<String>,
-        json: bool,
-    },
-    Suggestions {
-        json: bool,
-    },
-    Accept {
-        words: Vec<String>,
-        json: bool,
-    },
-    Reject {
         words: Vec<String>,
         json: bool,
     },
@@ -152,15 +133,7 @@ pub fn parse(args: &[String]) -> Result<Cmd, String> {
     match name.as_str() {
         "list" if words.is_empty() && !stdin => Ok(Cmd::List { json }),
         "list" => Err("`list` takes no words".into()),
-        "suggestions" if words.is_empty() && !stdin => Ok(Cmd::Suggestions { json }),
-        "suggestions" => Err("`suggestions` takes no words".into()),
-        "add" | "remove" | "accept" | "reject" if stdin => {
-            Err(format!("`{name}` doesn't read stdin; pass the words"))
-        }
-        "accept" if words.is_empty() => Err("`accept` needs at least one word".into()),
-        "reject" if words.is_empty() => Err("`reject` needs at least one word".into()),
-        "accept" => Ok(Cmd::Accept { words, json }),
-        "reject" => Ok(Cmd::Reject { words, json }),
+        "add" | "remove" if stdin => Err(format!("`{name}` doesn't read stdin; pass the words")),
         "add" if words.is_empty() => Err("`add` needs at least one word".into()),
         "remove" if words.is_empty() => Err("`remove` needs at least one word".into()),
         "add" => Ok(Cmd::Add { words, json }),
@@ -238,33 +211,23 @@ impl Report {
     }
 
     fn render(&self, json: bool) -> String {
-        self.render_keys(
-            json,
-            &[
-                ("added", "added"),
-                ("exists", "exists"),
-                ("removed", "removed"),
-                ("not_found", "not found"),
-            ],
-        )
-    }
-
-    /// `keys` pairs each JSON key with the verb whose words it lists.
-    fn render_keys(&self, json: bool, keys: &[(&str, &str)]) -> String {
         let mut out = String::new();
         if json {
-            let mut obj = serde_json::Map::new();
-            obj.insert("rev".into(), self.rev.into());
-            for (key, verb) in keys {
-                let words: Vec<&str> = self
-                    .lines
+            let of = |verb: &str| -> Vec<&str> {
+                self.lines
                     .iter()
-                    .filter(|(v, _)| v == verb)
+                    .filter(|(v, _)| *v == verb)
                     .map(|(_, w)| w.as_str())
-                    .collect();
-                obj.insert((*key).into(), words.into());
-            }
-            out = serde_json::Value::Object(obj).to_string();
+                    .collect()
+            };
+            out = serde_json::json!({
+                "rev": self.rev,
+                "added": of("added"),
+                "exists": of("exists"),
+                "removed": of("removed"),
+                "not_found": of("not found"),
+            })
+            .to_string();
             out.push('\n');
         } else {
             for (verb, w) in &self.lines {
@@ -340,83 +303,6 @@ pub fn execute(
             Ok(Reply {
                 out,
                 changed: false,
-            })
-        }
-        Cmd::Suggestions { json } => {
-            let list = store.suggestions().map_err(db)?;
-            if json {
-                let items: Vec<_> = list
-                    .iter()
-                    .map(|s| {
-                        serde_json::json!({
-                            "word": s.word,
-                            "heard": s.heard,
-                            "count": s.count,
-                            "first_ms": s.first_ms,
-                            "last_ms": s.last_ms,
-                        })
-                    })
-                    .collect();
-                let rev = store.dict_rev().map_err(db)?;
-                out = serde_json::json!({ "rev": rev, "suggestions": items }).to_string();
-                out.push('\n');
-            } else {
-                for s in &list {
-                    out.push_str(&s.word);
-                    out.push('\n');
-                }
-            }
-            Ok(Reply {
-                out,
-                changed: false,
-            })
-        }
-        Cmd::Accept { words, json } => {
-            let change = store.accept_suggestions(&words, now_ms).map_err(db)?;
-            let mut report = Report::new(change.rev);
-            for w in &words {
-                if report.mentions(w) {
-                    continue;
-                }
-                if let Some(s) = change.accepted.iter().find(|s| store::same_word(s, w)) {
-                    report.push("accepted", s);
-                } else if let Some(s) = change.exists.iter().find(|s| store::same_word(s, w)) {
-                    report.push("exists", s);
-                } else {
-                    report.push("not found", w);
-                }
-            }
-            Ok(Reply {
-                out: report.render_keys(
-                    json,
-                    &[
-                        ("accepted", "accepted"),
-                        ("exists", "exists"),
-                        ("not_found", "not found"),
-                    ],
-                ),
-                changed: !change.accepted.is_empty(),
-            })
-        }
-        Cmd::Reject { words, json } => {
-            let change = store.reject_suggestions(&words).map_err(db)?;
-            let mut report = Report::new(change.rev);
-            for w in &words {
-                if report.mentions(w) {
-                    continue;
-                }
-                match change.rejected.iter().find(|s| store::same_word(s, w)) {
-                    Some(s) => report.push("rejected", s),
-                    None => report.push("not found", w),
-                }
-            }
-            Ok(Reply {
-                out: report.render_keys(
-                    json,
-                    &[("rejected", "rejected"), ("not_found", "not found")],
-                ),
-                // The list of suggestions changed, not the dictionary.
-                changed: !change.rejected.is_empty(),
             })
         }
         Cmd::Add { words, json } => {
@@ -885,66 +771,6 @@ mod tests {
         assert_eq!(r.out, "added Kubernetes\nrev 1\n");
         let r = run_cmd(&s, "remove kubernetes KUBERNETES").unwrap();
         assert_eq!(r.out, "removed Kubernetes\nrev 2\n");
-    }
-
-    #[test]
-    fn parses_the_suggestion_commands() {
-        assert_eq!(
-            parse(&args("suggestions --json")),
-            Ok(Cmd::Suggestions { json: true })
-        );
-        assert_eq!(
-            parse(&args("accept Orca Zed")),
-            Ok(Cmd::Accept {
-                words: vec!["Orca".into(), "Zed".into()],
-                json: false
-            })
-        );
-        assert!(parse(&args("reject")).is_err());
-        assert!(parse(&args("accept -")).is_err());
-        assert!(parse(&args("suggestions Orca")).is_err());
-    }
-
-    #[test]
-    fn suggestions_lists_pending_words() {
-        let (s, _) = temp_store();
-        assert_eq!(run_cmd(&s, "suggestions").unwrap().out, "");
-        s.suggest("Orca", Some("orka"), 10).unwrap();
-        s.suggest("Orca", None, 20).unwrap();
-        assert_eq!(run_cmd(&s, "suggestions").unwrap().out, "Orca\n");
-        let r = run_cmd(&s, "suggestions --json").unwrap();
-        let v: serde_json::Value = serde_json::from_str(&r.out).unwrap();
-        assert_eq!(v["rev"], 0);
-        assert_eq!(v["suggestions"][0]["word"], "Orca");
-        assert_eq!(v["suggestions"][0]["heard"], "orka");
-        assert_eq!(v["suggestions"][0]["count"], 2);
-        assert!(!r.changed);
-    }
-
-    #[test]
-    fn accept_and_reject_report_each_word() {
-        let (s, _) = temp_store();
-        s.suggest("Orca", None, 10).unwrap();
-        s.suggest("Zed", None, 10).unwrap();
-        let r = run_cmd(&s, "accept orca Missing orca").unwrap();
-        assert_eq!(r.out, "accepted Orca\nnot found Missing\nrev 1\n");
-        assert!(r.changed);
-        let r = run_cmd(&s, "reject --json Zed Missing").unwrap();
-        let v: serde_json::Value = serde_json::from_str(&r.out).unwrap();
-        assert_eq!(v["rejected"], serde_json::json!(["Zed"]));
-        assert_eq!(v["not_found"], serde_json::json!(["Missing"]));
-        assert_eq!(v["rev"], 1);
-        assert!(r.changed);
-        let r = run_cmd(&s, "reject Zed").unwrap();
-        assert_eq!(r.out, "not found Zed\nrev 1\n");
-        assert!(!r.changed);
-        let r = run_cmd(&s, "accept --json Orca").unwrap();
-        let v: serde_json::Value = serde_json::from_str(&r.out).unwrap();
-        assert_eq!(
-            v["not_found"],
-            serde_json::json!(["Orca"]),
-            "already accepted"
-        );
     }
 
     #[test]

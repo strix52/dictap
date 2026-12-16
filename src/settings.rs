@@ -15,8 +15,6 @@ pub struct Settings {
     /// BCP-47 code; empty means auto-detect (no `languageCodes` sent).
     pub language: String,
     pub sounds: bool,
-    /// Read the text field after a paste and suggest dictionary words from the user's edits.
-    pub learn_corrections: bool,
     /// Dictations older than this many days are deleted; 0 keeps everything.
     pub keep_days: u32,
 }
@@ -28,7 +26,6 @@ impl Default for Settings {
             add_word_hotkey: String::new(),
             language: String::new(),
             sounds: true,
-            learn_corrections: false,
             keep_days: 0,
         }
     }
@@ -101,14 +98,14 @@ mod tests {
             add_word_hotkey: "Ctrl+Alt+D".into(),
             language: String::new(),
             sounds: false,
-            learn_corrections: true,
             keep_days: 30,
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
         assert_eq!(Settings::load(&path).language(), None);
 
-        std::fs::write(&path, r#"{"language":"fr-FR"}"#).unwrap();
+        // Unknown fields, such as the removed `learn_corrections`, are ignored.
+        std::fs::write(&path, r#"{"language":"fr-FR","learn_corrections":true}"#).unwrap();
         let s = Settings::load(&path);
         assert_eq!((s.language(), s.chord()), (Some("fr-FR"), Chord::DEFAULT));
 

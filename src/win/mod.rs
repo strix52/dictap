@@ -9,7 +9,6 @@ pub mod ipc;
 pub mod overlay;
 pub mod tray;
 pub mod ui;
-pub mod uia_watch;
 pub mod window;
 
 /// What a `GetMessageW` return value means. The API returns -1 on error, 0 for WM_QUIT and

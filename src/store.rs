@@ -43,8 +43,8 @@ INSERT OR IGNORE INTO meta (key, value) VALUES ('dict_rev', '0');
 PRAGMA user_version = 2;
 ";
 
-/// Words dictap may suggest. `pending` ones are offered; `rejected` ones are remembered so
-/// they are never offered again. Nothing in this table is sent to Gemini.
+/// The table for word suggestions, a feature since removed. Existing databases already
+/// ran this, so it stays to keep the schema version sequence; nothing reads the table now.
 const MIGRATE_V3: &str = "
 CREATE TABLE suggestions (
   word     TEXT PRIMARY KEY COLLATE NOCASE,
@@ -91,32 +91,6 @@ pub struct DictChange {
     /// Removed words as they were stored.
     pub removed: Vec<String>,
     /// The dictionary revision right after this write, read inside its transaction.
-    pub rev: i64,
-}
-
-/// A word dictap thinks belongs in the dictionary, waiting for a yes or a no.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Suggestion {
-    pub word: String,
-    /// What the transcript said instead, if known.
-    pub heard: Option<String>,
-    pub count: i64,
-    pub first_ms: i64,
-    pub last_ms: i64,
-}
-
-/// What `accept_suggestions` and `reject_suggestions` did, word by word.
-#[derive(Debug, Default, PartialEq)]
-pub struct SuggestionChange {
-    /// Moved into the dictionary.
-    pub accepted: Vec<String>,
-    /// Already in the dictionary; the suggestion is cleared.
-    pub exists: Vec<String>,
-    /// Marked so it is never suggested again.
-    pub rejected: Vec<String>,
-    /// Not a pending suggestion.
-    pub not_found: Vec<String>,
-    /// The dictionary revision right after this write.
     pub rev: i64,
 }
 
@@ -659,119 +633,6 @@ impl Store {
         Ok(change)
     }
 
-    /// Pending suggestions, most often seen first, then most recent.
-    pub fn suggestions(&self) -> rusqlite::Result<Vec<Suggestion>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT word, heard, count, first_ms, last_ms FROM suggestions
-             WHERE status = 'pending' ORDER BY count DESC, last_ms DESC, word",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(Suggestion {
-                word: r.get(0)?,
-                heard: r.get(1)?,
-                count: r.get(2)?,
-                first_ms: r.get(3)?,
-                last_ms: r.get(4)?,
-            })
-        })?;
-        rows.collect()
-    }
-
-    /// Records that `word` looks worth adding. Ignored if it is already in the dictionary or
-    /// was rejected; otherwise a new suggestion, or one more sighting of a pending one.
-    /// Returns whether the word is now pending.
-    pub fn suggest(&self, word: &str, heard: Option<&str>, now_ms: i64) -> rusqlite::Result<bool> {
-        let Some(word) = clean_word(word) else {
-            return Ok(false);
-        };
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let in_dictionary = tx
-            .query_row("SELECT 1 FROM dictionary WHERE word = ?1", [word], |_| {
-                Ok(())
-            })
-            .optional()?
-            .is_some();
-        let status: Option<String> = tx
-            .query_row(
-                "SELECT status FROM suggestions WHERE word = ?1",
-                [word],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let pending = match status.as_deref() {
-            _ if in_dictionary => false,
-            Some("rejected") => false,
-            Some(_) => {
-                tx.execute(
-                    "UPDATE suggestions SET count = count + 1, last_ms = ?2,
-                     heard = COALESCE(?3, heard) WHERE word = ?1",
-                    params![word, now_ms, heard],
-                )?;
-                true
-            }
-            None => {
-                tx.execute(
-                    "INSERT INTO suggestions (word, heard, count, first_ms, last_ms)
-                     VALUES (?1, ?2, 1, ?3, ?3)",
-                    params![word, heard, now_ms],
-                )?;
-                true
-            }
-        };
-        tx.commit()?;
-        Ok(pending)
-    }
-
-    /// Moves pending suggestions into the dictionary as `learned`.
-    pub fn accept_suggestions(
-        &self,
-        words: &[String],
-        now_ms: i64,
-    ) -> rusqlite::Result<SuggestionChange> {
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let mut change = SuggestionChange::default();
-        for w in words.iter().filter_map(|w| clean_word(w)) {
-            let stored = pending_word(&tx, w)?;
-            let Some(stored) = stored else {
-                change.not_found.push(w.to_string());
-                continue;
-            };
-            tx.execute("DELETE FROM suggestions WHERE word = ?1", [w])?;
-            if insert_word(&tx, &stored, "learned", now_ms)? {
-                change.accepted.push(stored);
-            } else {
-                change.exists.push(stored);
-            }
-        }
-        if !change.accepted.is_empty() {
-            bump_rev(&tx)?;
-        }
-        change.rev = read_rev(&tx)?;
-        tx.commit()?;
-        Ok(change)
-    }
-
-    /// Marks pending suggestions as rejected so they are not offered again.
-    pub fn reject_suggestions(&self, words: &[String]) -> rusqlite::Result<SuggestionChange> {
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let mut change = SuggestionChange::default();
-        for w in words.iter().filter_map(|w| clean_word(w)) {
-            match pending_word(&tx, w)? {
-                Some(stored) => {
-                    tx.execute(
-                        "UPDATE suggestions SET status = 'rejected' WHERE word = ?1",
-                        [w],
-                    )?;
-                    change.rejected.push(stored);
-                }
-                None => change.not_found.push(w.to_string()),
-            }
-        }
-        change.rev = read_rev(&tx)?;
-        tx.commit()?;
-        Ok(change)
-    }
-
     pub fn meta(&self, key: &str) -> rusqlite::Result<Option<String>> {
         self.conn
             .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
@@ -793,16 +654,6 @@ fn insert_word(conn: &Connection, word: &str, source: &str, now_ms: i64) -> rusq
         "INSERT OR IGNORE INTO dictionary (word, source, added_ms) VALUES (?1, ?2, ?3)",
         params![word, source, now_ms],
     )? == 1)
-}
-
-/// The stored spelling of a pending suggestion, if there is one.
-fn pending_word(conn: &Connection, word: &str) -> rusqlite::Result<Option<String>> {
-    conn.query_row(
-        "SELECT word FROM suggestions WHERE word = ?1 AND status = 'pending'",
-        [word],
-        |r| r.get(0),
-    )
-    .optional()
 }
 
 fn read_rev(conn: &Connection) -> rusqlite::Result<i64> {
@@ -994,85 +845,11 @@ pub mod tests {
         }
         let s = Store::open(&path).unwrap();
         assert_eq!(s.dictionary().unwrap().len(), 1);
-        assert!(s.suggestions().unwrap().is_empty());
-        assert!(s.suggest("Orca", None, 5).unwrap());
-    }
-
-    #[test]
-    fn a_suggestion_counts_sightings_and_skips_known_and_rejected_words() {
-        let (s, _) = temp_store();
-        assert!(s.suggest("Orca", Some("orka"), 10).unwrap());
-        assert!(s.suggest("orca", None, 20).unwrap());
-        assert!(s.suggest("Zed", None, 30).unwrap());
-        let got = s.suggestions().unwrap();
-        assert_eq!(got[0].word, "Orca");
-        assert_eq!(got[0].count, 2);
-        assert_eq!(got[0].heard.as_deref(), Some("orka"));
-        assert_eq!((got[0].first_ms, got[0].last_ms), (10, 20));
-        assert_eq!(got[1].word, "Zed");
-
-        s.edit_dictionary(&words(&["Known"]), &[], 1).unwrap();
-        assert!(
-            !s.suggest("known", None, 40).unwrap(),
-            "already in the dictionary"
-        );
-        s.reject_suggestions(&words(&["Zed"])).unwrap();
-        assert!(
-            !s.suggest("Zed", None, 50).unwrap(),
-            "rejected stays rejected"
-        );
-        let left: Vec<_> = s
-            .suggestions()
-            .unwrap()
-            .into_iter()
-            .map(|g| g.word)
-            .collect();
-        assert_eq!(left, ["Orca"]);
-    }
-
-    #[test]
-    fn accepting_adds_a_learned_word_and_bumps_the_revision() {
-        let (s, _) = temp_store();
-        s.edit_dictionary(&words(&["Manual"]), &[], 1).unwrap();
-        s.suggest("Orca", None, 10).unwrap();
-        let c = s.accept_suggestions(&words(&["orca", "Nope"]), 99).unwrap();
-        assert_eq!(c.accepted, ["Orca"]);
-        assert_eq!(c.not_found, ["Nope"]);
-        assert_eq!(c.rev, 2);
-        let (_, e) = s.dictionary_entries(100).unwrap();
-        let orca = e.iter().find(|e| e.word == "Orca").unwrap();
-        assert_eq!((orca.source.as_str(), orca.added_ms), ("learned", Some(99)));
-        assert_eq!(
-            e[0].word, "Manual",
-            "manual words stay ahead of learned ones"
-        );
-        assert!(s.suggestions().unwrap().is_empty());
-    }
-
-    #[test]
-    fn accepting_a_word_that_was_added_meanwhile_clears_it_without_a_new_revision() {
-        let (s, _) = temp_store();
-        s.suggest("Orca", None, 10).unwrap();
-        s.edit_dictionary(&words(&["Orca"]), &[], 20).unwrap();
-        let c = s.accept_suggestions(&words(&["Orca"]), 30).unwrap();
-        assert_eq!((c.accepted.len(), c.exists.len(), c.rev), (0, 1, 1));
-        assert!(s.suggestions().unwrap().is_empty());
-    }
-
-    #[test]
-    fn rejecting_hides_a_word_without_touching_the_dictionary() {
-        let (s, _) = temp_store();
-        s.suggest("Orca", None, 10).unwrap();
-        let c = s.reject_suggestions(&words(&["ORCA", "Nope"])).unwrap();
-        assert_eq!(
-            (c.rejected.as_slice(), c.not_found.as_slice()),
-            (&["Orca".to_string()][..], &["Nope".to_string()][..])
-        );
-        assert_eq!(c.rev, 0);
-        assert!(s.suggestions().unwrap().is_empty());
-        assert!(s.dictionary().unwrap().is_empty());
-        let again = s.reject_suggestions(&words(&["Orca"])).unwrap();
-        assert_eq!(again.not_found, ["Orca"], "already rejected");
+        let n: i64 = s
+            .conn
+            .query_row("SELECT COUNT(*) FROM suggestions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
     }
 
     #[test]

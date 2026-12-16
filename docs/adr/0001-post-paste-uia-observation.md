@@ -1,6 +1,6 @@
 # 0001: Post-paste observation via Windows UI Automation (opt-in experiment)
 
-Status: implemented, off by default. Cost on Chromium and Electron targets is being measured; it ships off regardless. Revised 2026-10-07.
+Status: removed 2026-12-16. The watcher shipped off by default and went unused, so its code was deleted. Implemented 2026-10-07.
 
 dictap may read the text field it just pasted into, for up to 20 seconds, to notice when the
 user corrects a misrecognized word. What it notices becomes a suggestion (ADR 0002), never a

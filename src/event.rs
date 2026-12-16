@@ -58,11 +58,6 @@ pub enum Event {
         result: Result<BatchText, GeminiError>,
     },
     Pasted(crate::paste::Pasted),
-    /// Corrections the user made to a pasted transcript: heard phrase → typed phrase.
-    Learned {
-        session: SessionId,
-        pairs: Vec<crate::learn::Pair>,
-    },
     /// A history Copy finished: the clipboard took the text, or didn't.
     Copied {
         request: RequestId,
@@ -112,11 +107,6 @@ pub enum Action {
     EditDictionary {
         added: Vec<String>,
         removed: Vec<String>,
-    },
-    /// Accept a suggested word into the dictionary, or dismiss it for good.
-    Suggestion {
-        word: String,
-        accept: bool,
     },
     SetApiKey(String),
     TestKey,

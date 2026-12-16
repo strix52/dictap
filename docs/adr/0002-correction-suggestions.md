@@ -1,7 +1,10 @@
 # 0002: Observed corrections become suggestions, not dictionary words
 
-Status: accepted 2026-10-07. Replaces "loose substitution filtering", which auto-learned any
-single-word substitution of 3+ characters that wasn't a common word.
+Status: removed 2026-12-16. Its only source, the correction watcher (ADR 0001), was off by
+default and unused, so suggestions and `dictap dict suggestions|accept|reject` were deleted.
+The `suggestions` table stays in existing databases, unread. Accepted 2026-10-07; replaced
+"loose substitution filtering", which auto-learned any single-word substitution of 3+
+characters that wasn't a common word.
 
 ## Context
 From the before and after text alone, a recognition fix ("Irish" → "Ayush") looks the same
