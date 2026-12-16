@@ -7,8 +7,8 @@ use base64::engine::general_purpose::STANDARD as B64;
 use serde_json::{Value, json};
 use std::fmt;
 
-pub const LIVE_MODEL: &str = "gemini-3.5-transcribe-live";
-pub const BATCH_MODEL: &str = "gemini-3.5-transcribe";
+pub const LIVE_MODEL: &str = "gemini-transcribe-live-1";
+pub const BATCH_MODEL: &str = "gemini-transcribe-1";
 /// The vocabulary budget: how many dictionary words dictap sends per dictation. This is
 /// dictap's choice; Gemini Live accepts up to 1,000 and recommends about 100.
 pub const MAX_VOCAB: usize = 100;
@@ -372,7 +372,7 @@ mod tests {
     #[test]
     fn setup_shapes() {
         let v: Value = serde_json::from_str(&live_setup(None, &[])).unwrap();
-        assert_eq!(v["setup"]["model"], "models/gemini-3.5-transcribe-live");
+        assert_eq!(v["setup"]["model"], "models/gemini-transcribe-live-1");
         assert_eq!(v["setup"]["inputAudioTranscription"], json!({}));
         let words: Vec<String> = (0..150).map(|i| format!("w{i}")).collect();
         let v: Value = serde_json::from_str(&live_setup(Some("en-GB"), &words)).unwrap();
