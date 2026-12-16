@@ -38,13 +38,13 @@
 
 dictap does one job: send your voice to a speech-to-text API and type the result. It has no local models and won't get them. Future versions may add other API providers, but the design assumes transcription happens online.
 
-That narrow scope is why it's small. With no model runtime or browser engine to ship, it uses about 15 MB of RAM and no CPU while it waits for the hotkey.
+That narrow scope is why it's small. With no model runtime or browser engine to ship, it uses about 10 MB of private memory and no CPU while it waits for the hotkey.
 
 We built it after using [OpenWhispr](https://github.com/OpenWhispr/openwhispr) only for cloud transcription. OpenWhispr does much more: local Whisper models, many providers, macOS and Linux, AI features. If you need any of that, use OpenWhispr. If cloud dictation on Windows is all you use, dictap covers it in a fraction of the footprint.
 
 ## Features
 
-- **Live transcript.** Words show in a small overlay as you speak. Audio streams to Gemini Live. If the stream fails, or returns no text within about 3 s of you stopping, the recording is uploaded instead.
+- **Live transcript.** Words show in a small overlay as you speak. Audio streams to Gemini Live (`gemini-transcribe-live-1`). If the stream fails, or returns no text within about 3 s of you stopping, the recording is uploaded to `gemini-transcribe-1` instead.
 - **History with Retry.** Each dictation is saved locally before it's pasted. Failed recordings are kept and can be retried with one click.
 - **Copy last transcription** from the tray menu if the text did not reach your text box.
 - **Clipboard left alone.** dictap pastes via the clipboard, then restores what was there when it safely can (best effort; if the clipboard changed meanwhile, your newer copy wins). Dictated text is kept out of <kbd>Win</kbd> + <kbd>V</kbd> history and cloud clipboard.
@@ -69,7 +69,7 @@ We built it after using [OpenWhispr](https://github.com/OpenWhispr/openwhispr) o
 
 1. Download [`dictap.exe`](https://github.com/strix52/dictap/releases/latest/download/dictap.exe) and run it. The exe isn't code-signed yet, so SmartScreen may block it: click **More info › Run anyway**, or [build it yourself](#build-from-source).
 2. Choose **Yes** to install. It goes to `%LOCALAPPDATA%\Programs\dictap` and starts.
-3. In Settings, paste a Gemini API key from [Google AI Studio](https://aistudio.google.com/apikey) and click **Save**.
+3. In Settings, paste a Gemini API key from [Google AI Studio](https://aistudio.google.com/apikey) and click **Save**. A free key works; its rate limits are set per Google Cloud project.
 4. Click into a text box, press <kbd>Ctrl</kbd> + <kbd>Win</kbd>, talk, press it again.
 
 dictap runs in the tray. Choose **No** at the install prompt, or pass `--portable`, to run it without installing.
