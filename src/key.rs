@@ -12,10 +12,6 @@ impl Secret {
         Secret(bytes)
     }
 
-    pub fn bytes(&self) -> &[u8] {
-        &self.0
-    }
-
     /// The key as text, trimmed. None if it isn't UTF-8.
     pub fn as_str(&self) -> Option<&str> {
         std::str::from_utf8(&self.0).ok().map(str::trim)

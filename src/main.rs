@@ -9,7 +9,6 @@ mod event;
 mod gemini;
 mod hotkey;
 mod hud;
-mod import;
 mod install;
 mod key;
 mod learn;
@@ -141,4 +140,3 @@ fn main() {
     log::info!("{NAME} exiting");
     log::logger().flush();
 }
-

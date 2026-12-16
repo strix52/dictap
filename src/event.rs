@@ -120,7 +120,6 @@ pub enum Action {
     },
     SetApiKey(String),
     TestKey,
-    ImportOpenWhispr,
     SetAutostart(bool),
 }
 

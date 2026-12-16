@@ -52,7 +52,6 @@ We built it after using [OpenWhispr](https://github.com/OpenWhispr/openwhispr) o
 - **Cancel** a slow transcription by pressing the hotkey twice. A countdown warns you before the 9:45 recording limit.
 - **API key in Windows Credential Manager**, not in a file.
 - **Per-user install, no admin.** Start menu entry (so Start search and Raycast find it), start with Windows, uninstall from Settings › Apps.
-- **OpenWhispr import** of history, dictionary and API key, read-only.
 
 <p align="center">
   <img src="docs/images/history.png" alt="History page: past dictations grouped by day, with the selected one shown in full and a Copy button" width="820">

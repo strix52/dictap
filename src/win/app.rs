@@ -288,7 +288,6 @@ enum Hit {
     Keep(u32),
     SaveKey,
     TestKey,
-    Import,
     Field(usize),
     /// Add the suggested word at this index.
     Accept(usize),
@@ -1822,9 +1821,6 @@ fn click(hit: Hit) {
                 refresh();
             }
         }
-        Hit::Import => {
-            request(Action::ImportOpenWhispr, Pending::Other);
-        }
         Hit::Accept(i) | Hit::Dismiss(i) => {
             let accept = matches!(hit, Hit::Accept(_));
             if let Some(Some(word)) = with(|a| a.suggestions.get(i).map(|s| s.word.clone())) {
@@ -2947,28 +2943,6 @@ impl App {
             None,
             Kind::Secondary,
             Hit::TestKey,
-        );
-
-        // Import
-        let card = self.section(p, x, &mut y, cw, "Import", 1);
-        self.row_text(
-            p,
-            card,
-            0,
-            "OpenWhispr",
-            (
-                "Copies your OpenWhispr history and dictionary; safe to repeat",
-                INK3,
-            ),
-        );
-        self.button(
-            p,
-            card.right() - 18.0,
-            card.y + 15.0,
-            "Import",
-            None,
-            Kind::Secondary,
-            Hit::Import,
         );
 
         y += 24.0;

@@ -1,6 +1,5 @@
 //! All Win32 `unsafe` lives under this module.
 
-pub mod aesgcm;
 pub mod app;
 pub mod clipboard;
 pub mod cred;

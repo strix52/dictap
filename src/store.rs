@@ -299,21 +299,6 @@ impl Store {
         tx.commit()
     }
 
-    /// Imported row; returns false if it was already imported.
-    pub fn insert_imported(
-        &self,
-        source: &str,
-        source_id: i64,
-        r: &NewRow<'_>,
-    ) -> rusqlite::Result<bool> {
-        let n = self.conn.execute(
-            "INSERT OR IGNORE INTO transcriptions (created_ms, text, duration_ms, model, status, error, source, source_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![r.created_ms, r.text, r.duration_ms, r.model, r.status, r.error, source, source_id],
-        )?;
-        Ok(n == 1)
-    }
-
     pub fn native_row(&self, session: SessionId) -> rusqlite::Result<Option<Row>> {
         self.conn
             .query_row(
@@ -787,50 +772,19 @@ impl Store {
         Ok(change)
     }
 
-    /// Importer path: adds words as `import`. Runs inside the caller's transaction.
-    pub fn add_words(&self, words: &[String], now_ms: i64) -> rusqlite::Result<usize> {
-        let mut added = 0;
-        for w in words.iter().filter_map(|w| clean_word(w)) {
-            if insert_word(&self.conn, w, "import", now_ms)? {
-                added += 1;
-            }
-        }
-        if added > 0 {
-            bump_rev(&self.conn)?;
-        }
-        Ok(added)
-    }
-
     pub fn meta(&self, key: &str) -> rusqlite::Result<Option<String>> {
         self.conn
             .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
             .optional()
     }
 
+    #[cfg(test)]
     pub fn set_meta(&self, key: &str, value: &str) -> rusqlite::Result<()> {
         self.conn.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
             [key, value],
         )?;
         Ok(())
-    }
-
-    /// Runs `f` in a transaction (used by the importer).
-    pub fn in_tx<T>(
-        &mut self,
-        f: impl FnOnce(&Store) -> rusqlite::Result<T>,
-    ) -> rusqlite::Result<T> {
-        self.conn.execute_batch("BEGIN")?;
-        match f(self) {
-            Ok(v) => {
-                self.conn.execute_batch("COMMIT")?;
-                Ok(v)
-            }
-            Err(e) => {
-                self.conn.execute_batch("ROLLBACK").ok();
-                Err(e)
-            }
-        }
     }
 }
 
@@ -967,29 +921,24 @@ pub mod tests {
     }
 
     #[test]
-    fn import_is_idempotent_and_dictionary_dedups() {
-        let (mut s, _) = temp_store();
-        assert!(s.insert_imported("openwhispr", 7, &new("a", 1)).unwrap());
-        assert!(!s.insert_imported("openwhispr", 7, &new("a", 1)).unwrap());
-        assert_eq!(
-            s.add_words(
-                &["Orca".into(), "orca".into(), " ".into(), "Gemini".into()],
-                9
+    fn legacy_imported_rows_still_read_and_dictionary_dedups() {
+        let (s, _) = temp_store();
+        s.conn
+            .execute(
+                "INSERT INTO transcriptions (created_ms, text, status, source, source_id)
+                 VALUES (1, 'from openwhispr', ?1, 'openwhispr', 7)",
+                [OK],
             )
-            .unwrap(),
-            2
+            .unwrap();
+        assert_eq!(
+            s.search("openwhispr", 10).unwrap()[0].text,
+            "from openwhispr"
         );
         s.replace_dictionary(&["B".into(), "a".into()], None, 9)
             .unwrap();
         assert_eq!(s.dictionary().unwrap(), ["a", "B"]);
         s.set_meta("k", "v").unwrap();
         assert_eq!(s.meta("k").unwrap().as_deref(), Some("v"));
-        let r: rusqlite::Result<()> = s.in_tx(|s| {
-            s.insert(&new("rolled back", 9))?;
-            Err(rusqlite::Error::InvalidQuery)
-        });
-        assert!(r.is_err());
-        assert_eq!(s.search("rolled", 10).unwrap().len(), 0);
     }
 
     fn words(w: &[&str]) -> Vec<String> {
@@ -1197,10 +1146,6 @@ pub mod tests {
         s.replace_dictionary(&words(&["x", "y"]), Some(2), 4)
             .unwrap();
         assert_eq!(s.dict_rev().unwrap(), 3);
-        s.add_words(&words(&["z"]), 5).unwrap();
-        assert_eq!(s.dict_rev().unwrap(), 4);
-        let (_, e) = s.dictionary_entries(100).unwrap();
-        assert_eq!(e.iter().find(|e| e.word == "z").unwrap().source, "import");
     }
 
     #[test]

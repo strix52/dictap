@@ -473,7 +473,7 @@ impl Core<NativeRuntime> {
 }
 
 impl<R: Runtime> Core<R> {
-    /// Builds a core without touching the machine: no settings read, no recovery, no import.
+    /// Builds a core without touching the machine: no settings read, no recovery.
     pub fn with_runtime(
         rt: R,
         paths: Paths,
@@ -520,7 +520,7 @@ impl<R: Runtime> Core<R> {
         }
     }
 
-    /// Real-machine start-up work: chord, folders, crash recovery, first-run import, pruning.
+    /// Real-machine start-up work: chord, folders, crash recovery, pruning.
     fn startup(&mut self) {
         let _ = self.rt.emit(Effect::SetChord(self.settings.chord()));
         let _ = self
@@ -531,16 +531,6 @@ impl<R: Runtime> Core<R> {
         persist::recover(&self.store, &RealFs, &self.dirs);
         self.last_session = persist::highest_known_session(&self.store, &self.dirs);
         self.enforce_retention();
-        if self
-            .store
-            .meta("openwhispr_import_ms")
-            .ok()
-            .flatten()
-            .is_none()
-            && crate::import::openwhispr_dir().is_some()
-        {
-            let _ = self.import_openwhispr();
-        }
         self.prune_history();
     }
 
@@ -1782,7 +1772,6 @@ impl<R: Runtime> Core<R> {
                 }
                 Err(e) => Err(e),
             },
-            Action::ImportOpenWhispr => self.import_openwhispr().map(|()| ActionSuccess::Done),
             Action::SetAutostart(on) => match crate::autostart::set(on) {
                 Ok(()) => Ok(ActionSuccess::Done),
                 Err(e) => {
@@ -1952,54 +1941,6 @@ impl<R: Runtime> Core<R> {
             return Err(fail("Couldn't start the key check"));
         }
         Ok(())
-    }
-
-    fn import_openwhispr(&mut self) -> Result<(), ActionFailure> {
-        let Some(dir) = crate::import::openwhispr_dir() else {
-            self.notice("OpenWhispr data not found", Tone::Info);
-            return Err(fail("OpenWhispr data not found"));
-        };
-        let history = crate::import::history(&mut self.store, &dir);
-        match &history {
-            Ok(r) => log::info!("import: {r:?}"),
-            Err(e) => log::warn!("import: {e}"),
-        }
-        let key_note = if self.key.is_some() {
-            ""
-        } else {
-            match crate::import::api_key(&dir) {
-                Ok(k) => match crate::key::store(k.as_str().unwrap_or("")) {
-                    Ok(()) => {
-                        self.key = crate::key::load().map(Arc::new);
-                        self.key_generation += 1;
-                        log::info!("import: API key imported");
-                        ", key imported"
-                    }
-                    Err(e) => {
-                        log::error!("import: key store: {e}");
-                        ", key not imported"
-                    }
-                },
-                Err(e) => {
-                    log::warn!("import: key: {e}");
-                    ", key not imported"
-                }
-            }
-        };
-        self.history_changed();
-        match history {
-            Ok(r) => {
-                self.notice(
-                    &format!("Imported {} from OpenWhispr{key_note}", r.imported),
-                    Tone::Info,
-                );
-                Ok(())
-            }
-            Err(e) => {
-                self.notice(&e, Tone::Error);
-                Err(fail(e))
-            }
-        }
     }
 
     // ---------------------------------------------------------------- housekeeping
